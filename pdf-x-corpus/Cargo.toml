@@ -1,0 +1,21 @@
+[package]
+name = "pdf-x-corpus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Corpus regression suite, ported from hayro-tests (see README.md). Renders the
+# hayro corpus (custom / pdf.js / PDFBox / PDFA) through the pdf-x pipeline and
+# pins the output against local snapshots — the "yesterday's self" oracle at
+# corpus scale. Snapshots and downloads are gitignored, like hayro.
+
+[dependencies]
+pdf-x-core = { path = "../pdf-x-core", features = ["rendering"] }
+pdf-x-device-tinyskia = { path = "../pdf-x-device-tinyskia" }
+image = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[[test]]
+name = "corpus"
+path = "tests/corpus/main.rs"

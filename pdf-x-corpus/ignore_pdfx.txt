@@ -1,0 +1,18 @@
+# pdf-x corpus backlog: entries that do not open/render yet.
+# Regenerate: cargo run -p pdf-x-corpus --bin triage -- [limit]
+# Fix a gap, delete its line (or re-run triage), then sync.py picks it up.
+corpus/0000325
+corpus/0010055
+corpus/0054044
+corpus/0134905
+corpus/0370851
+corpus/0380221
+corpus/0731182
+corpus/0942791
+custom/font_cid_1
+pdfbox/390
+pdfbox/647
+pdfjs/boundingBox_invalid
+pdfjs/bug1064894
+pdfjs/bug1077808
+pdfjs/bug1140761

@@ -1,0 +1,76 @@
+# pdf-x-corpus
+
+Corpus regression suite, ported from `hayro/hayro-tests` (manifest → sync →
+snapshot baseline → `REPLACE` regen → 3-panel diff images). The render engine
+is pdf-x (`pdf-x-core` + `pdf-x-device-tinyskia`); the workflow, snapshot
+semantics and corpus are hayro's.
+
+This is the "yesterday's self" oracle at corpus scale: it does not prove
+rendering is *correct*, it proves it does not silently *change*. The committed
+in-repo regression net stays `pdf-x-core/tests/pixel_md5_golden.rs`
+(pdfium-L1-style MD5 goldens over `tests/fixtures`).
+
+## Layout
+
+```
+manifest_{custom,pdfjs,pdfbox,corpus}.json   # copied from hayro-tests (full)
+sync.py                                      # download + generate tests
+ignore_pdfx.txt                              # pdf-x backlog (triage output, committed)
+src/lib.rs                                   # shared manifest selection
+src/bin/triage.rs                            # classify entries: ok / open-fail / render-fail
+tests/corpus/                                # generated snapshot tests
+downloads/ pdfs/ snapshots/ diffs/ store/    # gitignored
+diffs-hayro/                                  # cross-engine audit output (gitignored)
+```
+
+## First baseline (hayro workflow, verbatim)
+
+```bash
+python3 pdf-x-corpus/sync.py --limit 25      # download + generate tests
+cargo run -p pdf-x-corpus --bin triage       # build ignore_pdfx.txt (backlog)
+python3 pdf-x-corpus/sync.py --limit 25      # regenerate, minus ignored
+cargo test -p pdf-x-corpus                   # run 1: writes snapshots, panics "new reference image was created"
+cargo test -p pdf-x-corpus                   # run 2: must be green
+REPLACE=1 cargo test -p pdf-x-corpus         # after intentional changes: re-record, then re-run
+```
+
+`--limit N` takes the first N non-ignored entries per category (pilot = 25;
+omit / `--limit 0` for the full ~1260).
+
+Downloads go through the local proxy if direct access fails:
+`http_proxy=http://127.0.0.1:1080 https_proxy=… python3 sync.py`.
+sync.py sends a curl-style User-Agent — Cloudflare 403s the Python default.
+
+## The ratchet
+
+`ignore_pdfx.txt` is the quantified rendering backlog. Fix a gap, delete its
+line (triage skips ignored entries, so re-running alone will not re-test
+them), re-run `sync.py` — the test set only grows. Every entry in the ignore
+list is a future snapshot test.
+
+## Determinism
+
+Snapshots are gitignored and per-host, like hayro. pdf-x renders non-embedded
+standard-14 fonts from the bundled Foxit Base-14 programs (tiny-skia +
+ttf-parser/skrifa, no system font scanning), so output is deterministic
+run-to-run on a given host. Set `PDFX_LIBERATION_FONTS_DIR` (e.g. to
+`hayro/hayro-tests/assets`) to pin substituted-font metrics to Liberation
+TTFs — required for the cross-engine audit below.
+
+## Cross-engine audit: pdf-x vs hayro
+
+`tools/diff-hayro/` (standalone crate — cargo cannot resolve hayro's
+workspace inheritance from inside this workspace) renders the same corpus
+selection through hayro itself and compares page-by-page with pdfium
+image_diff-style metrics (max channel delta, % pixels differing, % pixels
+with delta > 16). Pixel-exact cross-engine equality is not achievable
+(fonts/AA/color), so this is an audit + ratchet tool, not a CI gate:
+
+```bash
+cargo run --manifest-path tools/diff-hayro/Cargo.toml --release -- [limit=25] [sig_pct=0.5]
+```
+
+- `pdf-x-corpus/diffs-hayro/report.txt` — per-page metrics
+- `pdf-x-corpus/diffs-hayro/*.png` — 3-panel diffs (hayro | diff | pdf-x) for
+  pages at/above the significance threshold; review these, fix pdf-x bugs,
+  re-run — the significant count should only go down.
