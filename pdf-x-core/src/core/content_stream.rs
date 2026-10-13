@@ -311,6 +311,107 @@ impl OpCode {
         }
     }
 
+    /// Expected operand count for this operator: `(num_args, variable_args)`.
+    ///
+    /// If `variable_args` is false, exactly `num_args` operands are expected;
+    /// if true, `[0, num_args]`.
+    ///
+    /// Source: pdf.js src/core/evaluator.js, `EvaluatorPreprocessor.opMap`.
+    pub fn arg_spec(&self) -> (usize, bool) {
+        match self {
+            // Graphic state
+            OpCode::SetLineWidth => (1, false),
+            OpCode::SetLineCap => (1, false),
+            OpCode::SetLineJoin => (1, false),
+            OpCode::SetMiterLimit => (1, false),
+            OpCode::SetDash => (2, false),
+            OpCode::SetRenderingIntent => (1, false),
+            OpCode::SetFlatness => (1, false),
+            OpCode::SetGState => (1, false),
+            OpCode::Save => (0, false),
+            OpCode::Restore => (0, false),
+            OpCode::Transform => (6, false),
+
+            // Path
+            OpCode::MoveTo => (2, false),
+            OpCode::LineTo => (2, false),
+            OpCode::CurveTo => (6, false),
+            OpCode::CurveTo2 => (4, false),
+            OpCode::CurveTo3 => (4, false),
+            OpCode::ClosePath => (0, false),
+            OpCode::Rectangle => (4, false),
+            OpCode::Stroke => (0, false),
+            OpCode::CloseStroke => (0, false),
+            OpCode::Fill => (0, false),
+            OpCode::EOFill => (0, false),
+            OpCode::FillStroke => (0, false),
+            OpCode::EOFillStroke => (0, false),
+            OpCode::CloseFillStroke => (0, false),
+            OpCode::CloseEOFillStroke => (0, false),
+            OpCode::EndPath => (0, false),
+
+            // Clipping
+            OpCode::Clip => (0, false),
+            OpCode::EOClip => (0, false),
+
+            // Text
+            OpCode::BeginText => (0, false),
+            OpCode::EndText => (0, false),
+            OpCode::SetCharSpacing => (1, false),
+            OpCode::SetWordSpacing => (1, false),
+            OpCode::SetHScale => (1, false),
+            OpCode::SetLeading => (1, false),
+            OpCode::SetFont => (2, false),
+            OpCode::SetTextRenderingMode => (1, false),
+            OpCode::SetTextRise => (1, false),
+            OpCode::MoveText => (2, false),
+            OpCode::SetLeadingMoveText => (2, false),
+            OpCode::SetTextMatrix => (6, false),
+            OpCode::NextLine => (0, false),
+            OpCode::ShowText => (1, false),
+            OpCode::ShowSpacedText => (1, false),
+            OpCode::NextLineShowText => (1, false),
+            OpCode::NextLineSetSpacingShowText => (3, false),
+
+            // Type3 fonts
+            OpCode::SetCharWidth => (2, false),
+            OpCode::SetCharWidthAndBounds => (6, false),
+
+            // Color
+            OpCode::SetStrokeColorSpace => (1, false),
+            OpCode::SetFillColorSpace => (1, false),
+            OpCode::SetStrokeColor => (4, true),
+            OpCode::SetStrokeColorN => (33, true),
+            OpCode::SetFillColor => (4, true),
+            OpCode::SetFillColorN => (33, true),
+            OpCode::SetStrokeGray => (1, false),
+            OpCode::SetFillGray => (1, false),
+            OpCode::SetStrokeRGBColor => (3, false),
+            OpCode::SetFillRGBColor => (3, false),
+            OpCode::SetStrokeCMYKColor => (4, false),
+            OpCode::SetFillCMYKColor => (4, false),
+
+            // Shading
+            OpCode::ShadingFill => (1, false),
+
+            // Images
+            OpCode::BeginInlineImage => (0, false),
+            OpCode::EndInlineImage => (1, false),
+
+            // XObjects / marked content
+            OpCode::PaintXObject => (1, false),
+            OpCode::MarkPoint => (1, false),
+            OpCode::MarkPointProps => (2, false),
+            OpCode::BeginMarkedContent => (1, false),
+            OpCode::BeginMarkedContentProps => (2, false),
+            OpCode::EndMarkedContent => (0, false),
+
+            // Compatibility
+            OpCode::BeginCompat => (0, false),
+            OpCode::EndCompat => (0, false),
+        }
+    }
+
     /// Returns the PDF operator string for this opcode.
     pub fn to_command(&self) -> &'static str {
         match self {
@@ -639,6 +740,10 @@ pub struct ContentStreamEvaluator {
 
     /// Font cache (font name -> Font object)
     fonts: FxHashMap<String, Font>,
+
+    /// Operands shifted off the front of an over-long argument list, to be
+    /// re-used by a later operator that is short on arguments.
+    non_processed_args: Vec<PDFObject>,
 }
 
 /// State for text extraction from content streams.
@@ -728,6 +833,7 @@ impl ContentStreamEvaluator {
             parser,
             text_state: TextExtractionState::default(),
             fonts: FxHashMap::default(),
+            non_processed_args: Vec::new(),
         }
     }
 
@@ -1195,14 +1301,10 @@ impl ContentStreamEvaluator {
         loop {
             // Check if we have more content
             if !self.parser.has_more() {
-                // End of stream
-                if args.is_empty() {
-                    return Ok(None);
-                } else {
-                    return Err(PDFError::Generic(
-                        "Content stream ended with operands but no operator".to_string(),
-                    ));
-                }
+                // End of stream: leftover operands without an operator are
+                // dropped, not an error. Source: pdf.js EvaluatorPreprocessor.read
+                // returns false on EOF regardless of pending args.
+                return Ok(None);
             }
 
             // Read next object - this can throw DataNotLoaded!
@@ -1210,23 +1312,73 @@ impl ContentStreamEvaluator {
 
             match obj {
                 PDFObject::EOF => {
-                    if args.is_empty() {
-                        return Ok(None);
-                    } else {
-                        return Err(PDFError::Generic(
-                            "Content stream ended with operands but no operator".to_string(),
-                        ));
-                    }
+                    return Ok(None);
                 }
                 // Commands are operators
                 obj if obj.is_command_like() => {
                     // Extract command string
                     let cmd_str = self.extract_command(&obj)?;
 
-                    let op = OpCode::from_command(&cmd_str)?;
+                    // Unknown commands are skipped, not fatal.
+                    // Source: pdf.js read() — `warn("Unknown command")` + continue.
+                    let Ok(op) = OpCode::from_command(&cmd_str) else {
+                        continue;
+                    };
                     if op == OpCode::BeginInlineImage {
                         return self.read_inline_image_operation();
                     }
+
+                    // Port of pdf.js EvaluatorPreprocessor.read argument-count
+                    // handling (src/core/evaluator.js): an over-long operand
+                    // list feeds its front entries to `nonProcessedArgs`, a short
+                    // one borrows them back; operators that still have too few
+                    // operands are SKIPPED (pdf.js "Skipping command" warn).
+                    //
+                    // Divergence, following hayro: an incomplete path-CONSTRUCTION
+                    // operator (m/l/c/v/y/h/re) ends the stream instead of being
+                    // skipped. pdf.js keeps skipping and errors out only after 10
+                    // consecutive invalid path operators (bug1443140), which fails
+                    // the whole page; hayro aborts the stream on the first one so
+                    // the valid prefix still renders and no random paths are drawn
+                    // from garbage operands
+                    // (hayro-syntax/src/content/mod.rs, TypedIter::next).
+                    let (num_args, variable_args) = op.arg_spec();
+                    if !variable_args {
+                        let mut args_len = args.len();
+                        if args_len != num_args {
+                            while args_len > num_args {
+                                self.non_processed_args.push(args.remove(0));
+                                args_len -= 1;
+                            }
+                            while args_len < num_args && !self.non_processed_args.is_empty() {
+                                args.insert(
+                                    0,
+                                    self.non_processed_args
+                                        .pop()
+                                        .expect("non_processed_args is non-empty, so pop succeeds"),
+                                );
+                                args_len += 1;
+                            }
+                        }
+                        if args_len < num_args {
+                            if matches!(
+                                op,
+                                OpCode::MoveTo
+                                    | OpCode::LineTo
+                                    | OpCode::CurveTo
+                                    | OpCode::CurveTo2
+                                    | OpCode::CurveTo3
+                                    | OpCode::ClosePath
+                                    | OpCode::Rectangle
+                            ) {
+                                return Ok(None);
+                            }
+                            // Too few operands — the command cannot run, skip it.
+                            args.clear();
+                            continue;
+                        }
+                    }
+
                     return Ok(Some(Operation::new(op, normalize_args(op, args))));
                 }
                 // Everything else is an operand
@@ -1590,9 +1742,44 @@ mod tests {
 
     #[test]
     fn test_unknown_operator() {
+        // Unknown commands are skipped (pdf.js read(): warn "Unknown command"
+        // + continue), so the stream ends cleanly instead of erroring.
         let mut eval = create_evaluator("10 20 XYZ");
-        let result = eval.read_operation();
-        assert!(result.is_err());
+        assert!(eval.read_operation().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_overlong_args_shift_front_to_next_op() {
+        // pdf.js read(): an over-long operand list shifts its FRONT entries to
+        // nonProcessedArgs; the operator runs with the remaining (last) ones.
+        let mut eval = create_evaluator("/F1 12 14 Tf 100 200 Td");
+        let tf = eval.read_operation().unwrap().unwrap();
+        assert_eq!(tf.op, OpCode::SetFont);
+        assert_eq!(
+            tf.args,
+            vec![PDFObject::Number(12.0), PDFObject::Number(14.0)]
+        );
+        let td = eval.read_operation().unwrap().unwrap();
+        assert_eq!(td.op, OpCode::MoveText);
+        assert_eq!(td.args.len(), 2);
+    }
+
+    #[test]
+    fn test_short_non_path_op_is_skipped() {
+        // 5 operands for a 6-operand Tm: the command is skipped, parsing
+        // continues with the following operator (pdf.js "Skipping command").
+        let mut eval = create_evaluator("1 2 3 4 5 Tm 10 20 m");
+        let op = eval.read_operation().unwrap().unwrap();
+        assert_eq!(op.op, OpCode::MoveTo);
+        assert_eq!(op.args.len(), 2);
+    }
+
+    #[test]
+    fn test_short_path_op_ends_stream() {
+        // hayro: an incomplete path-construction operator (m/l/c/v/y/h/re)
+        // aborts the stream — no random paths from garbage operands.
+        let mut eval = create_evaluator("10 m 20 30 l 40 50 m");
+        assert!(eval.read_operation().unwrap().is_none());
     }
 
     #[test]
