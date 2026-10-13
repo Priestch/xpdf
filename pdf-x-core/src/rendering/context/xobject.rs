@@ -605,6 +605,28 @@ impl<'a, D: Device> RenderingContext<'a, D> {
                     Some(rgba) => (rgba, true),
                     None => (decoded_data, decoded_has_alpha),
                 }
+            } else if !is_image_mask
+                && !has_image_smask
+                && decoded_bpc == 8
+                && xobject_dict.get("Mask").is_some()
+            {
+                // Explicit /Mask (stencil image or color-key array), applied only
+                // when no /SMask — hayro's else-if chain order.
+                // Source: PDF §8.9.6.4, hayro-interpret/src/x_object.rs.
+                let mut resolver = self.resolver.take();
+                let result = apply_explicit_mask(
+                    &decoded_data,
+                    color_space_name,
+                    decoded_width,
+                    decoded_height,
+                    xobject_dict.get("Mask"),
+                    &mut resolver,
+                );
+                self.resolver = resolver;
+                match result {
+                    Some(rgba) => (rgba, true),
+                    None => (decoded_data, decoded_has_alpha),
+                }
             } else {
                 (decoded_data, decoded_has_alpha)
             };

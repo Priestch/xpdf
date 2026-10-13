@@ -282,6 +282,14 @@ pub(super) fn parse_shading(
                 function,
             }
         }
+        5 => {
+            let data = stream_data?;
+            let triangles = parse_type5_lattice_mesh(dict, data, function.as_ref().is_some())?;
+            ShadingKind::TriangleMesh {
+                triangles,
+                function,
+            }
+        }
         6 | 7 => {
             let data = stream_data?;
             let triangles =
@@ -393,6 +401,134 @@ pub(super) fn parse_shading_color_space(
         },
         _ => None,
     }
+}
+
+/// Type 5 lattice-form Gouraud-shaded triangle mesh (PDF §8.7.4.6.5).
+///
+/// Vertices come in rows of `/VerticesPerRow`; each vertex is x, y, then one
+/// color value per component, byte-aligned. Consecutive rows are stitched
+/// into two triangles per lattice cell. There is no per-vertex flag (unlike
+/// type 4), so the reader is purely sequential.
+///
+/// Source: hayro-interpret/src/shading.rs `read_lattice_triangles`.
+pub(super) fn parse_type5_lattice_mesh(
+    dict: &HashMap<String, PDFObject>,
+    data: &[u8],
+    has_function: bool,
+) -> Option<Vec<crate::rendering::shading::ShadingTriangle>> {
+    use super::shading::{ShadingTriangle, ShadingVertex};
+
+    let bits_per_coordinate = dict.get("BitsPerCoordinate").and_then(|v| v.as_number())? as usize;
+    let bits_per_component = dict.get("BitsPerComponent").and_then(|v| v.as_number())? as usize;
+    let vertices_per_row = dict.get("VerticesPerRow").and_then(|v| v.as_number())? as usize;
+    if bits_per_coordinate == 0
+        || bits_per_coordinate > 32
+        || bits_per_component == 0
+        || bits_per_component > 32
+        || vertices_per_row < 2
+    {
+        return None;
+    }
+
+    let decode = number_array(dict.get("Decode"))?;
+    if decode.len() < 6 {
+        return None;
+    }
+    let x_min = decode[0];
+    let x_max = decode[1];
+    let y_min = decode[2];
+    let y_max = decode[3];
+    let component_decode = &decode[4..];
+    let component_count = if has_function {
+        1
+    } else {
+        component_decode.len() / 2
+    };
+    if component_count == 0 || component_decode.len() < component_count * 2 {
+        return None;
+    }
+
+    let decoded = dict
+        .get("Filter")
+        .and_then(|filter| crate::core::decode::apply_filters(data, filter).ok())
+        .unwrap_or_else(|| data.to_vec());
+    let mut reader = MeshBitReader::new(&decoded);
+    let coord_max = sample_max(bits_per_coordinate)?;
+    let component_max = sample_max(bits_per_component)?;
+
+    let read_vertex = |reader: &mut MeshBitReader<'_>| -> Option<ShadingVertex> {
+        let x = interpolate_number(
+            reader.read(bits_per_coordinate)? as f64,
+            0.0,
+            coord_max,
+            x_min,
+            x_max,
+        );
+        let y = interpolate_number(
+            reader.read(bits_per_coordinate)? as f64,
+            0.0,
+            coord_max,
+            y_min,
+            y_max,
+        );
+        let mut components = Vec::with_capacity(component_count);
+        for i in 0..component_count {
+            let d0 = component_decode[i * 2];
+            let d1 = component_decode[i * 2 + 1];
+            components.push(interpolate_number(
+                reader.read(bits_per_component)? as f64,
+                0.0,
+                component_max,
+                d0,
+                d1,
+            ));
+        }
+        reader.align_byte();
+        Some(ShadingVertex { x, y, components })
+    };
+
+    let vertex_bits = bits_per_coordinate * 2 + bits_per_component * component_count;
+    let mut rows: Vec<Vec<ShadingVertex>> = Vec::new();
+    'rows: loop {
+        let mut row = Vec::with_capacity(vertices_per_row);
+        for _ in 0..vertices_per_row {
+            if reader.remaining_bits() < vertex_bits {
+                break 'rows;
+            }
+            row.push(read_vertex(&mut reader)?);
+        }
+        rows.push(row);
+    }
+
+    let mut triangles = Vec::new();
+    for i in 0..rows.len().saturating_sub(1) {
+        for j in 0..vertices_per_row - 1 {
+            // Two triangles per lattice cell, hayro's split.
+            let cell = [
+                rows[i][j].clone(),
+                rows[i + 1][j].clone(),
+                rows[i][j + 1].clone(),
+            ];
+            let twin = [
+                rows[i + 1][j + 1].clone(),
+                rows[i + 1][j].clone(),
+                rows[i][j + 1].clone(),
+            ];
+            for tri in [cell, twin] {
+                let (p0, p1, p2) = (&tri[0], &tri[1], &tri[2]);
+                if points_nearly_same(p0, p1) || points_nearly_same(p1, p2) {
+                    continue;
+                }
+                triangles.push(ShadingTriangle {
+                    p0: p0.clone(),
+                    p1: p1.clone(),
+                    p2: p2.clone(),
+                });
+            }
+        }
+    }
+
+    Some(triangles)
 }
 
 pub(super) fn parse_type4_triangle_mesh(
@@ -1501,24 +1637,20 @@ pub(super) fn color_from_color_space(
                     None => return None,
                 };
                 // PDF spec §6.2.11: all-None colorants produce no visible output.
-                let all_none =
-                    colorants.iter().all(|c| c.as_ref().as_name() == Some("None"));
+                let all_none = colorants
+                    .iter()
+                    .all(|c| c.as_ref().as_name() == Some("None"));
                 if all_none {
                     return None;
                 }
-                let tint_values: Vec<f64> =
-                    args.iter().filter_map(|a| a.as_number()).collect();
+                let tint_values: Vec<f64> = args.iter().filter_map(|a| a.as_number()).collect();
                 if tint_values.len() != colorants.len() {
                     return None;
                 }
-                let alternate =
-                    resolve_object_clone(arr[2].as_ref().clone(), resolver)?;
-                let tint_fn =
-                    resolve_object_clone(arr[3].as_ref().clone(), resolver)?;
-                let alternate_components =
-                    components_for_color_space(&alternate, resolver).max(1);
-                let components =
-                    eval_tint_function(&tint_fn, &tint_values, alternate_components)?;
+                let alternate = resolve_object_clone(arr[2].as_ref().clone(), resolver)?;
+                let tint_fn = resolve_object_clone(arr[3].as_ref().clone(), resolver)?;
+                let alternate_components = components_for_color_space(&alternate, resolver).max(1);
+                let components = eval_tint_function(&tint_fn, &tint_values, alternate_components)?;
                 color_from_components(&alternate, &components, resolver)
             }
             Some(PDFObject::Name(name)) if name == "ICCBased" && arr.len() >= 2 => {
@@ -1543,15 +1675,14 @@ pub(super) fn is_none_colorant(color_space: &PDFObject) -> bool {
         Some(PDFObject::Name(name)) if name == "Separation" && arr.len() >= 2 => {
             arr.get(1).and_then(|v| v.as_ref().as_name()) == Some("None")
         }
-        Some(PDFObject::Name(name)) if name == "DeviceN" && arr.len() >= 2 => {
-            arr.get(1)
-                .and_then(|v| v.as_ref().as_array())
-                .is_some_and(|colorants| {
-                    colorants
-                        .iter()
-                        .all(|c| c.as_ref().as_name() == Some("None"))
-                })
-        }
+        Some(PDFObject::Name(name)) if name == "DeviceN" && arr.len() >= 2 => arr
+            .get(1)
+            .and_then(|v| v.as_ref().as_array())
+            .is_some_and(|colorants| {
+                colorants
+                    .iter()
+                    .all(|c| c.as_ref().as_name() == Some("None"))
+            }),
         _ => false,
     }
 }
@@ -1948,6 +2079,175 @@ pub(super) fn number_array(object: Option<&PDFObject>) -> Option<Vec<f64>> {
         .collect()
 }
 
+/// How to convert expanded Indexed lookup values (in the base space) to RGB.
+///
+/// Source: pdf.js src/core/colorspace.js `IndexedCS.getRgbItem` — each index
+/// maps to base-space components via the lookup table, then through the base
+/// space to RGB. ICCBased bases fall back to their /Alternate per /N
+/// (no CMS in the core).
+enum IndexedBase {
+    Rgb,
+    Gray,
+    Cmyk,
+    Lab {
+        xw: f64,
+        yw: f64,
+        zw: f64,
+        amin: f64,
+        amax: f64,
+        bmin: f64,
+        bmax: f64,
+    },
+}
+
+impl IndexedBase {
+    fn channels(&self) -> usize {
+        match self {
+            IndexedBase::Rgb | IndexedBase::Lab { .. } => 3,
+            IndexedBase::Gray => 1,
+            IndexedBase::Cmyk => 4,
+        }
+    }
+
+    fn to_rgb(&self, data: Vec<u8>) -> Vec<u8> {
+        match self {
+            IndexedBase::Rgb => data,
+            IndexedBase::Gray => {
+                let mut out = Vec::with_capacity(data.len() * 3);
+                for v in data {
+                    out.extend_from_slice(&[v, v, v]);
+                }
+                out
+            }
+            IndexedBase::Cmyk => {
+                let mut out = Vec::with_capacity(data.len() / 4 * 3);
+                for px in data.chunks_exact(4) {
+                    #[cfg(feature = "rendering")]
+                    let (r, g, b) = crate::rendering::cmyk_icc::cmyk_pixel_to_rgb(
+                        px[0] as f32 / 255.0,
+                        px[1] as f32 / 255.0,
+                        px[2] as f32 / 255.0,
+                        px[3] as f32 / 255.0,
+                    );
+                    #[cfg(not(feature = "rendering"))]
+                    let (r, g, b, _) = crate::rendering::graphics_state::cmyk_polynomial(
+                        px[0] as f64 / 255.0,
+                        px[1] as f64 / 255.0,
+                        px[2] as f64 / 255.0,
+                        px[3] as f64 / 255.0,
+                    );
+                    out.extend_from_slice(&[r, g, b]);
+                }
+                out
+            }
+            IndexedBase::Lab { .. } => {
+                let (xw, yw, zw, amin, amax, bmin, bmax) = match self {
+                    IndexedBase::Lab {
+                        xw,
+                        yw,
+                        zw,
+                        amin,
+                        amax,
+                        bmin,
+                        bmax,
+                    } => (*xw, *yw, *zw, *amin, *amax, *bmin, *bmax),
+                    _ => unreachable!("matched Lab above"),
+                };
+                lab_to_rgb(&data, xw, yw, zw, amin, amax, bmin, bmax)
+            }
+        }
+    }
+}
+
+/// Determine the base space of an Indexed color space: resolve indirect refs
+/// (both of the base entry itself and inside an ICCBased array), then classify.
+fn indexed_base(
+    base: &PDFObject,
+    resolver: &mut Option<&mut dyn PageResolver>,
+) -> Option<IndexedBase> {
+    // Resolve the base entry itself if indirect.
+    let resolved;
+    let base = match base {
+        PDFObject::Ref(r) => {
+            let res = resolver.as_mut()?;
+            resolved = res.resolve_ref(r.num, r.generation).ok()?;
+            &*resolved
+        }
+        other => other,
+    };
+
+    fn name_of(obj: &PDFObject) -> Option<&str> {
+        match obj {
+            PDFObject::Name(n) => Some(n.as_str()),
+            _ => None,
+        }
+    }
+
+    match base {
+        PDFObject::Name(n) => match n.as_str() {
+            "DeviceRGB" | "CalRGB" => Some(IndexedBase::Rgb),
+            "DeviceGray" | "CalGray" => Some(IndexedBase::Gray),
+            "DeviceCMYK" => Some(IndexedBase::Cmyk),
+            "Lab" => {
+                let (xw, yw, zw, amin, amax, bmin, bmax) = parse_lab_params(&[]);
+                Some(IndexedBase::Lab {
+                    xw,
+                    yw,
+                    zw,
+                    amin,
+                    amax,
+                    bmin,
+                    bmax,
+                })
+            }
+            _ => None,
+        },
+        PDFObject::Array(arr) if !arr.is_empty() => match name_of(&arr[0]) {
+            Some("CalRGB") => Some(IndexedBase::Rgb),
+            Some("CalGray") => Some(IndexedBase::Gray),
+            Some("Lab") => {
+                let (xw, yw, zw, amin, amax, bmin, bmax) = parse_lab_params(arr);
+                Some(IndexedBase::Lab {
+                    xw,
+                    yw,
+                    zw,
+                    amin,
+                    amax,
+                    bmin,
+                    bmax,
+                })
+            }
+            Some("ICCBased") => {
+                // [/ICCBased stream] — fall back to /Alternate semantics based
+                // on /N (pdf.js does the same without a CMS).
+                let stream_ref = arr.get(1)?;
+                let resolved_stream;
+                let stream = match &**stream_ref {
+                    PDFObject::Ref(r) => {
+                        let res = resolver.as_mut()?;
+                        resolved_stream = res.resolve_ref(r.num, r.generation).ok()?;
+                        &*resolved_stream
+                    }
+                    other => other,
+                };
+                let n = match stream {
+                    PDFObject::Stream { dict, .. } => {
+                        dict.get("N").and_then(|v| v.as_number())? as i64
+                    }
+                    _ => return None,
+                };
+                match n {
+                    1 => Some(IndexedBase::Gray),
+                    4 => Some(IndexedBase::Cmyk),
+                    _ => Some(IndexedBase::Rgb),
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Resolve and expand an Indexed color space lookup table.
 pub(super) fn expand_indexed_cs(
     data: &[u8],
@@ -1991,15 +2291,10 @@ pub(super) fn expand_indexed_cs(
         return (data.to_vec(), false);
     }
 
-    let base_channels = match &*cs_arr[1] {
-        PDFObject::Name(n) => match n.as_str() {
-            "DeviceRGB" | "CalRGB" => 3,
-            "DeviceGray" | "CalGray" => 1,
-            "DeviceCMYK" => 4,
-            _ => 3,
-        },
-        _ => 3,
-    };
+    // Classify the base space (resolving indirect refs); fall back to RGB when
+    // unrecognizable, matching the previous behavior.
+    let base = indexed_base(&cs_arr[1], resolver).unwrap_or(IndexedBase::Rgb);
+    let base_channels = base.channels();
 
     // Get lookup table (inline String/HexString/Stream or Ref).
     let lut = match &*cs_arr[3] {
@@ -2049,18 +2344,18 @@ pub(super) fn expand_indexed_cs(
         .map(|value| value as u32)
         .unwrap_or(255);
 
-    (
-        expand_indexed(
-            data,
-            &lut,
-            base_channels,
-            bits_per_component,
-            width,
-            height,
-            hival,
-        ),
-        true,
-    )
+    let expanded = expand_indexed(
+        data,
+        &lut,
+        base_channels,
+        bits_per_component,
+        width,
+        height,
+        hival,
+    );
+    // Map the base-space values to RGB so the caller's "DeviceRGB" tag is
+    // truthful regardless of the actual base family.
+    (base.to_rgb(expanded), true)
 }
 
 pub(super) fn is_indexed_color_space(
@@ -2626,6 +2921,129 @@ pub(super) fn image_smask_alpha(
     if alpha.len() < pixel_count {
         return None;
     }
+
+    let mut rgba = Vec::with_capacity(pixel_count * 4);
+    match channels {
+        1 => {
+            for (gray, alpha) in color_data.iter().take(pixel_count).zip(alpha.iter()) {
+                rgba.extend_from_slice(&[*gray, *gray, *gray, *alpha]);
+            }
+        }
+        4 => {
+            for (pixel, alpha) in color_data
+                .chunks_exact(4)
+                .take(pixel_count)
+                .zip(alpha.iter())
+            {
+                rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], *alpha]);
+            }
+        }
+        _ => {
+            for (pixel, alpha) in color_data
+                .chunks_exact(3)
+                .take(pixel_count)
+                .zip(alpha.iter())
+            {
+                rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], *alpha]);
+            }
+        }
+    }
+    Some(rgba)
+}
+
+/// Apply an explicit `/Mask` (PDF §8.9.6.4) to already-decoded image data,
+/// producing RGBA. Two forms:
+///
+/// - a stencil mask image stream (commonly `ImageMask true` + JBIG2/CCITT):
+///   its samples gate the base image's alpha (sample 1 = paint, 0 =
+///   transparent — with `expand_1bpc_image_to_8bpc(255)` this is exactly the
+///   decoded gray value, so `decode_smask_image`'s output works as alpha);
+/// - a color-key array `[min_1 max_1 … min_n max_n]`: pixels where every
+///   component falls inside its range become transparent.
+///
+/// Source: hayro-interpret/src/x_object.rs (the `luma_data` else-if chain:
+/// SMaskInData → SMask → Mask-stream → Mask-array).
+pub(super) fn apply_explicit_mask(
+    color_data: &[u8],
+    color_space_name: Option<&str>,
+    width: u32,
+    height: u32,
+    mask_obj: Option<&PDFObject>,
+    resolver: &mut Option<&mut dyn PageResolver>,
+) -> Option<Vec<u8>> {
+    let channels = match color_space_name {
+        Some("DeviceGray") | Some("CalGray") => 1,
+        Some("DeviceCMYK") => 4,
+        _ => 3,
+    };
+    let pixel_count = width as usize * height as usize;
+    if color_data.len() < pixel_count.saturating_mul(channels) {
+        return None;
+    }
+
+    // Resolve the mask (indirect refs to either form).
+    let resolved_mask;
+    let mask = match mask_obj? {
+        PDFObject::Ref(r) => {
+            let res = resolver.as_mut()?;
+            resolved_mask = res.resolve_ref(r.num, r.generation).ok()?;
+            &*resolved_mask
+        }
+        other => other,
+    };
+    if matches!(mask, PDFObject::Name(n) if n == "None") {
+        return None;
+    }
+
+    let alpha: Vec<u8> = match mask {
+        PDFObject::Array(arr)
+            if !arr.is_empty()
+                && arr.len() % 2 == 0
+                && arr.iter().all(|v| v.as_number().is_some()) =>
+        {
+            // Color-key masking: opaque when any component is OUTSIDE its range.
+            let ranges: Vec<(f64, f64)> = arr
+                .chunks(2)
+                .map(|pair| {
+                    (
+                        pair[0].as_number().unwrap_or_default(),
+                        pair[1].as_number().unwrap_or_default(),
+                    )
+                })
+                .collect();
+            let mut alpha = vec![0u8; pixel_count];
+            for (pixel, alpha_px) in color_data
+                .chunks_exact(channels)
+                .take(pixel_count)
+                .zip(alpha.iter_mut())
+            {
+                let inside = pixel
+                    .iter()
+                    .zip(ranges.iter())
+                    .all(|(component, (min, max))| {
+                        (*component as f64) >= *min && (*component as f64) <= *max
+                    });
+                *alpha_px = if inside { 0 } else { 255 };
+            }
+            alpha
+        }
+        PDFObject::Stream { dict, .. } => {
+            let mut alpha = decode_smask_image(mask, width, height, resolver)?;
+            if alpha.len() < pixel_count {
+                return None;
+            }
+            // An ImageMask stencil paints where the raw sample is 1, but the
+            // 1-bpp decoders emit DeviceGray polarity (bit set = white), which
+            // `decode_smask_image` expands to 255. Invert for stencil semantics.
+            if matches!(dict.get("ImageMask"), Some(PDFObject::Boolean(true))) {
+                for a in alpha.iter_mut() {
+                    *a = 255 - *a;
+                }
+            }
+            alpha
+        }
+        _ => return None,
+    };
 
     let mut rgba = Vec::with_capacity(pixel_count * 4);
     match channels {

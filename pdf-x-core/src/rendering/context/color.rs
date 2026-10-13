@@ -343,7 +343,7 @@ impl<'a, D: Device> RenderingContext<'a, D> {
             .and_then(|v| v.as_number())
             .unwrap_or(0.0) as i32;
 
-        if !matches!(shading_type, 1..=4 | 6..=7) {
+        if !matches!(shading_type, 1..=7) {
             return None;
         }
 
