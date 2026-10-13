@@ -1,0 +1,28 @@
+# Cross-engine differential audit: pdf-x vs hayro on the pdf-x-corpus corpus.
+#
+# Own [workspace] table on purpose: hayro lives in a sibling workspace whose
+# members inherit `workspace = true` dependencies, and cargo resolves those
+# against the *dependent's* workspace root — depending on it from inside the
+# xpdf workspace fails with "dependency.hayro-interpret was not found".
+# A standalone crate builds against hayro's own workspace cleanly.
+#
+# Build & run from the repo root:
+#   cargo run --manifest-path tools/diff-hayro/Cargo.toml --release -- [limit] [sig_pct]
+
+[workspace]
+
+[package]
+name = "diff-hayro"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+pdf-x-corpus = { path = "../../pdf-x-corpus" }
+pdf-x-core = { path = "../../pdf-x-core", features = ["rendering"] }
+pdf-x-device-tinyskia = { path = "../../pdf-x-device-tinyskia" }
+hayro = { path = "../../hayro/hayro", default-features = false }
+image = "0.25"
+
+[profile.release]
+debug = false
