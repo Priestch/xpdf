@@ -1,0 +1,45 @@
+# MD5 pixel-hash goldens (pdfium-style L1). Regenerate with:
+#   UPDATE_MD5=1 cargo test --test pixel_md5_golden --features rendering
+# Only in the same commit as an intentional rendering change.
+# Scale 1, tiny-skia backend, stride-normalized RGBA rows.
+ok TrueType_without_cmap.pdf 0 200 50 859d7ec4a35cb329a7ccf97ff8715b55
+ok aes-128-test.pdf 0 596 842 da2cee3f37630666cb2e30ca564ed097
+ok aes-128-test.pdf 1 596 842 439d36ff52aeb9b42d44737480c1df71
+ok aes-128-test.pdf 2 596 842 5a7ac5ede39ce26b576609a63082e45e
+ok annotation-border-styles.pdf 0 596 842 d6372f649f3a9b21399bbc11662903b1
+ok annotation-text.pdf 0 612 792 65ee137160c5e97a6fb4a6833bf86b79
+ok asciihexdecode.pdf 0 795 842 982d6b3e445fee7c539c0dd4f78f9487
+ok bad-xref.pdf 0 612 792 1940568c9ba33bac5d0b1ee9558c76b3
+ok basicapi.pdf 0 596 842 da2cee3f37630666cb2e30ca564ed097
+ok basicapi.pdf 1 596 842 439d36ff52aeb9b42d44737480c1df71
+ok basicapi.pdf 2 596 842 5a7ac5ede39ce26b576609a63082e45e
+ok catalog-in-objstm-aes.pdf 0 595 842 4584c0902d8ebd03a30708fa67e47300
+render-fail compressed-object-stream.pdf 0
+ok empty.pdf 0 612 792 1940568c9ba33bac5d0b1ee9558c76b3
+ok flatedecode.pdf 0 612 792 b9b574b7dc093274d6158048c8ccb753
+ok issue3115.pdf 0 612 792 1940568c9ba33bac5d0b1ee9558c76b3
+ok linearized.pdf 0 612 792 1940568c9ba33bac5d0b1ee9558c76b3
+ok rc4-128-empty.pdf 0 596 842 da2cee3f37630666cb2e30ca564ed097
+ok rc4-128-empty.pdf 1 596 842 439d36ff52aeb9b42d44737480c1df71
+ok rc4-128-empty.pdf 2 596 842 5a7ac5ede39ce26b576609a63082e45e
+ok rc4-128-test.pdf 0 596 842 da2cee3f37630666cb2e30ca564ed097
+ok rc4-128-test.pdf 1 596 842 439d36ff52aeb9b42d44737480c1df71
+ok rc4-128-test.pdf 2 596 842 5a7ac5ede39ce26b576609a63082e45e
+ok rotation.pdf 0 612 792 c08df28bf25331ee3067fe735e27b1f7
+ok rotation.pdf 1 792 612 7d67e48207e3d175f7bd30e209fa8f75
+ok simpletype3font.pdf 0 612 792 e9439910300e7f5e1ba18e1a11abd60c
+ok tracemonkey.pdf 0 612 792 be01bd696ca3aa3fbe25ad7d58ea87ed
+ok tracemonkey.pdf 1 612 792 33704c4fdc0d0cc1d7f821f23d62d8da
+ok tracemonkey.pdf 2 612 792 a4414a96609b9a93055b2c606c668e34
+ok tracemonkey.pdf 3 612 792 b28538000a0be3fa6fc16fe5df7f5b92
+ok tracemonkey.pdf 4 612 792 e93cd58b6702814e377ca55020d51e74
+ok tracemonkey.pdf 5 612 792 11a9c9b0a7a852e28f0b665784d84dda
+ok tracemonkey.pdf 6 612 792 361dad7103bf7eb7a2c12335cbca005e
+ok tracemonkey.pdf 7 612 792 1d190cbb9cb5acb79ccd3a8f89f29469
+ok tracemonkey.pdf 8 612 792 55733385084d5509727ea84cab14341d
+ok tracemonkey.pdf 9 612 792 399d62b282cd1f83306fcd21571e24a1
+ok tracemonkey.pdf 10 612 792 bb5adeb3811cca39a6f176b46d958dc7
+ok tracemonkey.pdf 11 612 792 360092b4cb5aa0d9316f98812c8822b6
+ok tracemonkey.pdf 12 612 792 5417d8c93c1ef0bf44e307f71f4f2ea1
+ok tracemonkey.pdf 13 612 792 e09c4f851eebd0f6f77bb8d31beccd92
+ok xref-stream.pdf 0 612 792 e264a18662843b451f5cbf13dad14030
