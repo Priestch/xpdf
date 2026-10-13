@@ -1115,7 +1115,7 @@ fn decode_l(l: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{calrgb_to_rgb, ShadingFunction};
+    use super::{ShadingFunction, calrgb_to_rgb};
 
     fn reflected_gray_function() -> ShadingFunction {
         ShadingFunction::PostScript {
@@ -1193,7 +1193,12 @@ dup dup 0 gt exch 1 le and {
         let hi = calrgb_to_rgb(&[0.75, 0.75, 0.75], &wp, &bp, &gamma, &matrix);
         // With identity matrix the Bradford normalization to D65 produces
         // values < 1 for achromatic inputs, so hi > lo.
-        assert!(hi[0] > lo[0], "CalRGB should be monotonic: lo={:?} hi={:?}", lo, hi);
+        assert!(
+            hi[0] > lo[0],
+            "CalRGB should be monotonic: lo={:?} hi={:?}",
+            lo,
+            hi
+        );
         assert!(hi[1] > lo[1], "CalRGB should be monotonic");
         assert!(hi[2] > lo[2], "CalRGB should be monotonic");
     }
@@ -1210,6 +1215,9 @@ dup dup 0 gt exch 1 le and {
         let mid_linear = calrgb_to_rgb(&[0.5, 0.5, 0.5], &wp, &bp, &gamma, &matrix);
         let mid_gamma1 = calrgb_to_rgb(&[0.5, 0.5, 0.5], &wp, &bp, &[1.0, 1.0, 1.0], &matrix);
         // gamma=2 makes 0.5^2=0.25 which is darker than gamma=1's 0.5
-        assert!(mid_linear[0] < mid_gamma1[0], "gamma=2 should darken vs gamma=1");
+        assert!(
+            mid_linear[0] < mid_gamma1[0],
+            "gamma=2 should darken vs gamma=1"
+        );
     }
 }

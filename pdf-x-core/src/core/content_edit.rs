@@ -222,7 +222,12 @@ impl EditableContentStream {
     /// `old_bytes_len` is the byte-buffer length *before* the splice.
     /// `new_bytes_len` is the length *after*.  The affected fragment's
     /// length and all subsequent fragments' offsets shift by the difference.
-    fn recalc_fragment_bounds(&mut self, op_index: usize, old_bytes_len: usize, new_bytes_len: usize) {
+    fn recalc_fragment_bounds(
+        &mut self,
+        op_index: usize,
+        old_bytes_len: usize,
+        new_bytes_len: usize,
+    ) {
         let delta = new_bytes_len as isize - old_bytes_len as isize;
         if delta == 0 {
             return;
@@ -242,9 +247,7 @@ impl EditableContentStream {
     /// For unmodified fragments: returns the original raw data.
     /// For modified fragments: returns the spliced decoded bytes with
     /// `/Length` updated and re-compression applied if needed.
-    pub fn serialize_fragments(
-        &self,
-    ) -> PDFResult<Vec<(Vec<u8>, Option<String>)>> {
+    pub fn serialize_fragments(&self) -> PDFResult<Vec<(Vec<u8>, Option<String>)>> {
         let mut results = Vec::with_capacity(self.fragments.len());
 
         for frag in &self.fragments {
@@ -261,13 +264,12 @@ impl EditableContentStream {
                 }
                 Some(f) if f == "FlateDecode" && !frag.has_decode_parms => {
                     // Re-compress with flate.
-                    use flate2::write::DeflateEncoder;
                     use flate2::Compression;
+                    use flate2::write::DeflateEncoder;
                     use std::io::Write;
                     let mut buf = Vec::new();
                     {
-                        let mut encoder =
-                            DeflateEncoder::new(&mut buf, Compression::fast());
+                        let mut encoder = DeflateEncoder::new(&mut buf, Compression::fast());
                         encoder
                             .write_all(decoded)
                             .map_err(|e| PDFError::Generic(format!("flate compress: {e}")))?;
@@ -596,9 +598,7 @@ impl<'a> TextRunLocator<'a> {
                 let span_bytes = &self.ecs.bytes[prev_op.span.clone()];
                 if let Some((name, _)) = parse_tf_args(span_bytes) {
                     if let Some(font) = self.fonts.get(&name) {
-                        return super::content_stream::decode_text_with_font(
-                            font, text_bytes,
-                        );
+                        return super::content_stream::decode_text_with_font(font, text_bytes);
                     }
                 }
                 break;
@@ -641,9 +641,7 @@ fn extract_single_string_arg(span_bytes: &[u8]) -> Option<Vec<u8>> {
                         // the bytes ARE the char codes (after escape processing).
                         // TODO: handle \n, \r, \\n, \NNN octal escapes.
                         // For now, do minimal escape processing.
-                        return Some(unescape_pdf_string(
-                            &span_str.as_bytes()[open + 1..i],
-                        ));
+                        return Some(unescape_pdf_string(&span_str.as_bytes()[open + 1..i]));
                     }
                 }
                 b'\\' => {
@@ -969,11 +967,7 @@ fn hex_val(c: u8) -> u8 {
 }
 
 fn hex_nibble(n: u8) -> u8 {
-    if n < 10 {
-        b'0' + n
-    } else {
-        b'a' + n - 10
-    }
+    if n < 10 { b'0' + n } else { b'a' + n - 10 }
 }
 
 // ── Tests ────────────────────────────────────────────────────────────
@@ -997,10 +991,7 @@ mod tests {
         )
     }
 
-    fn make_fragment_with_offset(
-        decoded: &str,
-        offset: usize,
-    ) -> (Vec<u8>, ContentFragment) {
+    fn make_fragment_with_offset(decoded: &str, offset: usize) -> (Vec<u8>, ContentFragment) {
         let bytes = decoded.as_bytes().to_vec();
         let len = bytes.len();
         (
@@ -1188,7 +1179,11 @@ mod tests {
         // First op should be in fragment 0, text ops in fragment 1.
         assert_eq!(ecs.ops[0].stream_index, 0);
         // Find the Tj op — should be in fragment 1.
-        let tj = ecs.ops.iter().find(|o| o.op == Some(OpCode::ShowText)).unwrap();
+        let tj = ecs
+            .ops
+            .iter()
+            .find(|o| o.op == Some(OpCode::ShowText))
+            .unwrap();
         assert_eq!(tj.stream_index, 1);
     }
 
@@ -1316,7 +1311,10 @@ mod tests {
         assert_eq!(unescape_pdf_string(b"Hello\\nWorld"), b"Hello\nWorld");
         assert_eq!(unescape_pdf_string(b"Hello\\rWorld"), b"Hello\rWorld");
         assert_eq!(unescape_pdf_string(b"(parens)"), b"(parens)");
-        assert_eq!(unescape_pdf_string(b"(nested (inner))"), b"(nested (inner))");
+        assert_eq!(
+            unescape_pdf_string(b"(nested (inner))"),
+            b"(nested (inner))"
+        );
     }
 
     #[test]

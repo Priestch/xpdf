@@ -442,7 +442,10 @@ impl DeltaLayer {
 
     /// Get the total count of changes (modifications + additions + deletions).
     pub fn change_count(&self) -> usize {
-        self.modified.len() + self.new_objects.len() + self.deleted.len() + self.trailer_overrides.len()
+        self.modified.len()
+            + self.new_objects.len()
+            + self.deleted.len()
+            + self.trailer_overrides.len()
     }
 
     /// Get the next object number that will be assigned.
@@ -778,10 +781,7 @@ impl Command for SetInfoCommand {
         match &self.previous_entries {
             Some((info_ref, obj)) => {
                 delta.modify_object(*info_ref, obj.clone());
-                delta.set_trailer_override(
-                    "Info".into(),
-                    PDFObject::Ref(*info_ref),
-                );
+                delta.set_trailer_override("Info".into(), PDFObject::Ref(*info_ref));
             }
             None => {
                 // Remove the /Info we created.
@@ -814,15 +814,12 @@ impl Command for SetInfoCommand {
         match &self.previous_entries {
             Some((info_ref, _)) => {
                 delta.modify_object(*info_ref, info_obj.clone());
-                delta.set_trailer_override(
-                    "Info".into(),
-                    PDFObject::Ref(*info_ref),
-                );
+                delta.set_trailer_override("Info".into(), PDFObject::Ref(*info_ref));
             }
             None => {
-                let r = self.new_info_ref.ok_or_else(|| {
-                    PDFError::Generic("Missing new info ref for redo".into())
-                })?;
+                let r = self
+                    .new_info_ref
+                    .ok_or_else(|| PDFError::Generic("Missing new info ref for redo".into()))?;
                 delta.restore_new_object(r, info_obj.clone());
                 delta.set_trailer_override("Info".into(), PDFObject::Ref(r));
             }
@@ -931,10 +928,7 @@ impl Command for DeletePageCommand {
             .unwrap_or(0.0) as u32;
 
         let mut new_parent = parent_dict;
-        new_parent.insert(
-            "Kids".to_string(),
-            PDFObject::Array(new_kids.into()),
-        );
+        new_parent.insert("Kids".to_string(), PDFObject::Array(new_kids.into()));
         new_parent.insert(
             "Count".to_string(),
             PDFObject::Number((parent_count.saturating_sub(1)) as f64),
@@ -955,10 +949,7 @@ impl Command for DeletePageCommand {
                 PDFObject::Dictionary(d) => d.clone(),
                 _ => continue,
             };
-            let current_count = dict
-                .get("Count")
-                .and_then(|c| c.as_number())
-                .unwrap_or(0.0) as u32;
+            let current_count = dict.get("Count").and_then(|c| c.as_number()).unwrap_or(0.0) as u32;
             let mut new_dict = dict;
             new_dict.insert(
                 "Count".to_string(),
@@ -996,23 +987,16 @@ impl Command for DeletePageCommand {
             .to_vec();
 
         let mut new_kids: Vec<Box<PDFObject>> = kids;
-        new_kids.insert(
-            self.kid_index,
-            Box::new(PDFObject::Ref(self.page_ref)),
-        );
+        new_kids.insert(self.kid_index, Box::new(PDFObject::Ref(self.page_ref)));
 
         // Restore parent's /Count from original.
         let original_parent_count = match &self.original_parent {
-            PDFObject::Dictionary(d) => d
-                .get("Count")
-                .and_then(|c| c.as_number())
-                .unwrap_or(0.0) as u32,
+            PDFObject::Dictionary(d) => {
+                d.get("Count").and_then(|c| c.as_number()).unwrap_or(0.0) as u32
+            }
             _ => 0,
         };
-        parent_dict.insert(
-            "Kids".to_string(),
-            PDFObject::Array(new_kids.into()),
-        );
+        parent_dict.insert("Kids".to_string(), PDFObject::Array(new_kids.into()));
         parent_dict.insert(
             "Count".to_string(),
             PDFObject::Number(original_parent_count as f64),
@@ -1029,14 +1013,12 @@ impl Command for DeletePageCommand {
                 continue;
             }
             // Read the current ancestor from delta (it was modified in execute).
-            let ancestor_delta = delta
-                .get(ancestor_ref)
-                .ok_or_else(|| {
-                    PDFError::Generic(format!(
-                        "Ancestor {} {} not in delta during undo",
-                        ancestor_ref.num, ancestor_ref.generation
-                    ))
-                })?;
+            let ancestor_delta = delta.get(ancestor_ref).ok_or_else(|| {
+                PDFError::Generic(format!(
+                    "Ancestor {} {} not in delta during undo",
+                    ancestor_ref.num, ancestor_ref.generation
+                ))
+            })?;
 
             let mut dict = match &ancestor_delta.object {
                 PDFObject::Dictionary(d) => d.clone(),

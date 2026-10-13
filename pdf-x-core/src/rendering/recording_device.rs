@@ -217,7 +217,11 @@ impl fmt::Display for DeviceCall {
                 write!(f, "rect({:.6},{:.6},{:.6},{:.6})", x, y, w, h)
             }
             DeviceCall::ClosePath => write!(f, "close_path"),
-            DeviceCall::DrawPath { mode, paint, stroke } => {
+            DeviceCall::DrawPath {
+                mode,
+                paint,
+                stroke,
+            } => {
                 write!(f, "draw_path({}, paint={}, stroke={})", mode, paint, stroke)
             }
             DeviceCall::ClipPath(rule) => write!(f, "clip_path({})", rule),
@@ -241,7 +245,15 @@ impl fmt::Display for DeviceCall {
             } => write!(
                 f,
                 "draw_text(font={}, size={:.6}, paint={}, tm={}, hscale={:.6}, rise={:.6}, cs={:.6}, ws={:.6}, bytes={})",
-                font, size, paint, fmt_matrix(text_matrix), hscale, rise, cs, ws, byte_len
+                font,
+                size,
+                paint,
+                fmt_matrix(text_matrix),
+                hscale,
+                rise,
+                cs,
+                ws,
+                byte_len
             ),
             DeviceCall::DrawType0GlyphRun {
                 font,
@@ -255,18 +267,41 @@ impl fmt::Display for DeviceCall {
             } => write!(
                 f,
                 "draw_type0_glyph_run(font={}, size={:.6}, paint={}, glyphs={}, vertical={}, tm={}, hscale={:.6}, rise={:.6})",
-                font, size, paint, glyph_count, vertical, fmt_matrix(text_matrix), hscale, rise
+                font,
+                size,
+                paint,
+                glyph_count,
+                vertical,
+                fmt_matrix(text_matrix),
+                hscale,
+                rise
             ),
-            DeviceCall::ClipText { font, size, byte_len } => write!(
+            DeviceCall::ClipText {
+                font,
+                size,
+                byte_len,
+            } => write!(
                 f,
                 "clip_text(font={}, size={:.6}, bytes={})",
                 font, size, byte_len
             ),
             DeviceCall::FlushTextClip => write!(f, "flush_text_clip"),
-            DeviceCall::DrawImage { w, h, transform, bpc, has_alpha, is_mask } => write!(
+            DeviceCall::DrawImage {
+                w,
+                h,
+                transform,
+                bpc,
+                has_alpha,
+                is_mask,
+            } => write!(
                 f,
                 "draw_image({}x{}, bpc={}, alpha={}, mask={}, tm={})",
-                w, h, bpc, has_alpha, is_mask, fmt_matrix(transform)
+                w,
+                h,
+                bpc,
+                has_alpha,
+                is_mask,
+                fmt_matrix(transform)
             ),
             DeviceCall::DrawShading { n_components } => {
                 write!(f, "draw_shading(n={})", n_components)
@@ -286,7 +321,14 @@ impl fmt::Display for DeviceCall {
             DeviceCall::SetSoftMask { has_mask } => {
                 write!(f, "set_soft_mask(has_mask={})", has_mask)
             }
-            DeviceCall::FillPathWithPatternCell { rule, rgba_len, cell_w, cell_h, x_step, y_step } => {
+            DeviceCall::FillPathWithPatternCell {
+                rule,
+                rgba_len,
+                cell_w,
+                cell_h,
+                x_step,
+                y_step,
+            } => {
                 write!(
                     f,
                     "fill_path_with_pattern_cell(rule={}, rgba_len={}, cell={}x{}, step={:.6},{:.6})",
@@ -296,14 +338,34 @@ impl fmt::Display for DeviceCall {
             DeviceCall::LoadFontData { name, data_len } => {
                 write!(f, "load_font_data(name={}, bytes={})", name, data_len)
             }
-            DeviceCall::SetFontWidths { name, first_char, count } => {
-                write!(f, "set_font_widths(name={}, first={}, count={})", name, first_char, count)
+            DeviceCall::SetFontWidths {
+                name,
+                first_char,
+                count,
+            } => {
+                write!(
+                    f,
+                    "set_font_widths(name={}, first={}, count={})",
+                    name, first_char, count
+                )
             }
             DeviceCall::SetFontRawCidCodes { name, enabled } => {
-                write!(f, "set_font_raw_cid_codes(name={}, enabled={})", name, enabled)
+                write!(
+                    f,
+                    "set_font_raw_cid_codes(name={}, enabled={})",
+                    name, enabled
+                )
             }
-            DeviceCall::SetFontCidVerticalMetrics { name, vertical, widths2_count } => {
-                write!(f, "set_font_cid_vertical_metrics(name={}, vertical={}, w2_count={})", name, vertical, widths2_count)
+            DeviceCall::SetFontCidVerticalMetrics {
+                name,
+                vertical,
+                widths2_count,
+            } => {
+                write!(
+                    f,
+                    "set_font_cid_vertical_metrics(name={}, vertical={}, w2_count={})",
+                    name, vertical, widths2_count
+                )
             }
             DeviceCall::SetFontCidToGidMap { name, map_len } => {
                 write!(f, "set_font_cid_to_gid_map(name={}, len={})", name, map_len)
@@ -414,15 +476,7 @@ impl Device for RecordingDevice {
         self.calls.push(DeviceCall::LineTo(x, y));
     }
 
-    fn curve_to(
-        &mut self,
-        cp1x: f64,
-        cp1y: f64,
-        cp2x: f64,
-        cp2y: f64,
-        x: f64,
-        y: f64,
-    ) {
+    fn curve_to(&mut self, cp1x: f64, cp1y: f64, cp2x: f64, cp2y: f64, x: f64, y: f64) {
         self.calls
             .push(DeviceCall::CurveTo(cp1x, cp1y, cp2x, cp2y, x, y));
     }
@@ -450,8 +504,7 @@ impl Device for RecordingDevice {
     }
 
     fn clip_path(&mut self, rule: FillRule) -> PDFResult<()> {
-        self.calls
-            .push(DeviceCall::ClipPath(fmt_fill_rule(rule)));
+        self.calls.push(DeviceCall::ClipPath(fmt_fill_rule(rule)));
         Ok(())
     }
 
@@ -477,8 +530,7 @@ impl Device for RecordingDevice {
     }
 
     fn set_blend_mode(&mut self, mode: BlendMode) {
-        self.calls
-            .push(DeviceCall::SetBlendMode(fmt_blend(mode)));
+        self.calls.push(DeviceCall::SetBlendMode(fmt_blend(mode)));
     }
 
     fn set_opacity(&mut self, opacity: f64) {
@@ -634,8 +686,23 @@ impl Device for RecordingDevice {
     }
 
     fn clip_text(
-        &mut self, text_bytes: &[u8], font_name: &str, font_size: f64, text_matrix: &[f64; 6], horizontal_scaling: f64, text_rise: f64, char_spacing: f64, word_spacing: f64) {
-        let _ = (text_matrix, horizontal_scaling, text_rise, char_spacing, word_spacing);
+        &mut self,
+        text_bytes: &[u8],
+        font_name: &str,
+        font_size: f64,
+        text_matrix: &[f64; 6],
+        horizontal_scaling: f64,
+        text_rise: f64,
+        char_spacing: f64,
+        word_spacing: f64,
+    ) {
+        let _ = (
+            text_matrix,
+            horizontal_scaling,
+            text_rise,
+            char_spacing,
+            word_spacing,
+        );
         self.calls.push(DeviceCall::ClipText {
             font: font_name.to_string(),
             size: font_size,
@@ -899,8 +966,12 @@ mod tests {
         use super::super::shading::{Shading, ShadingColorSpace, ShadingFunction, ShadingKind};
         let shading = Shading {
             kind: ShadingKind::Axial {
-                x0: 0.0, y0: 0.0, x1: 100.0, y1: 100.0,
-                t0: 0.0, t1: 1.0,
+                x0: 0.0,
+                y0: 0.0,
+                x1: 100.0,
+                y1: 100.0,
+                t0: 0.0,
+                t1: 1.0,
                 function: ShadingFunction::Exponential {
                     c0: vec![0.0, 0.0, 0.0],
                     c1: vec![1.0, 1.0, 1.0],

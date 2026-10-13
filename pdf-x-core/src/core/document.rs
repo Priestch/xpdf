@@ -368,14 +368,11 @@ impl PDFDocument {
     pub fn rotate_page(&mut self, page_index: usize, degrees: u16) -> PDFResult<()> {
         let page = self.get_page(page_index)?;
         let (num, generation) = page.reference().ok_or_else(|| {
-            PDFError::Generic(
-                "Cannot rotate a page without an indirect object reference".into(),
-            )
+            PDFError::Generic("Cannot rotate a page without an indirect object reference".into())
         })?;
         let original_page = page.dict().clone();
-        let cmd =
-            RotatePageCommand::new(Ref::new(num, generation), degrees)
-                .with_original_page(original_page);
+        let cmd = RotatePageCommand::new(Ref::new(num, generation), degrees)
+            .with_original_page(original_page);
         self.execute_command(Box::new(cmd))
     }
 
@@ -386,10 +383,7 @@ impl PDFDocument {
     ///
     /// Non-ASCII string values should be passed through
     /// [`SetInfoCommand::encode_info_string`] first.
-    pub fn set_info(
-        &mut self,
-        entries: Vec<(String, Option<PDFObject>)>,
-    ) -> PDFResult<()> {
+    pub fn set_info(&mut self, entries: Vec<(String, Option<PDFObject>)>) -> PDFResult<()> {
         // 1. Determine the /Info ref: check delta trailer override first, then base trailer.
         let info_ref = self
             .doc_store
@@ -398,12 +392,10 @@ impl PDFDocument {
             .cloned()
             .or_else(|| {
                 let trailer = self.xref().trailer();
-                trailer
-                    .as_ref()
-                    .and_then(|t| match t {
-                        PDFObject::Dictionary(d) => d.get("Info").cloned(),
-                        _ => None,
-                    })
+                trailer.as_ref().and_then(|t| match t {
+                    PDFObject::Dictionary(d) => d.get("Info").cloned(),
+                    _ => None,
+                })
             })
             .and_then(|v| match v {
                 PDFObject::Ref(r) => Some(r),
@@ -649,9 +641,7 @@ impl PDFDocument {
         // 1. Resolve the page and its parent chain.
         let page = self.get_page(page_index)?;
         let page_ref = page.reference().ok_or_else(|| {
-            PDFError::Generic(
-                "Cannot delete a page without an indirect object reference".into(),
-            )
+            PDFError::Generic("Cannot delete a page without an indirect object reference".into())
         })?;
         let page_ref = Ref::new(page_ref.0, page_ref.1);
 
@@ -796,10 +786,7 @@ impl PDFDocument {
     ///
     /// Returns `(parent_ref, kid_index_within_parent, ancestors)` where `ancestors`
     /// is a list of `(ref, current_count)` from the immediate parent up to root `/Pages`.
-    fn page_parent_chain(
-        &mut self,
-        page_index: usize,
-    ) -> PDFResult<(Ref, usize, Vec<(Ref, u32)>)> {
+    fn page_parent_chain(&mut self, page_index: usize) -> PDFResult<(Ref, usize, Vec<(Ref, u32)>)> {
         use crate::PDFObject;
 
         // Get the root /Pages *ref* (not resolved), so the DFS can track it.
@@ -814,7 +801,11 @@ impl PDFDocument {
             .clone();
         let root_pages_ref = match &pages_ref_obj {
             PDFObject::Ref(r) => Ref::new(r.num, r.generation),
-            _ => return Err(PDFError::Generic("/Pages is not an indirect reference".into())),
+            _ => {
+                return Err(PDFError::Generic(
+                    "/Pages is not an indirect reference".into(),
+                ));
+            }
         };
 
         let mut store = self.doc_store_mut();
@@ -836,9 +827,7 @@ impl PDFDocument {
                 PDFObject::Ref(ref_obj) => {
                     let ref_key = (ref_obj.num, ref_obj.generation);
                     if visited_refs.contains(&ref_key) {
-                        return Err(PDFError::Generic(
-                            "Circular reference in page tree".into(),
-                        ));
+                        return Err(PDFError::Generic("Circular reference in page tree".into()));
                     }
                     visited_refs.insert(ref_key);
                     let obj = store.resolve_ref(ref_obj.num, ref_obj.generation)?;
@@ -871,10 +860,9 @@ impl PDFDocument {
                     loop {
                         let obj = store.resolve_ref(current.num, current.generation)?;
                         let count = match &*obj {
-                            PDFObject::Dictionary(d) => d
-                                .get("Count")
-                                .and_then(|c| c.as_number())
-                                .unwrap_or(0.0) as u32,
+                            PDFObject::Dictionary(d) => {
+                                d.get("Count").and_then(|c| c.as_number()).unwrap_or(0.0) as u32
+                            }
                             _ => 0,
                         };
                         ancestors.push((current, count));
@@ -925,8 +913,7 @@ impl PDFDocument {
             let kids_array = match kids {
                 PDFObject::Array(arr) => arr.clone(),
                 PDFObject::Ref(ref_obj) => {
-                    let fetched =
-                        store.resolve_ref(ref_obj.num, ref_obj.generation)?;
+                    let fetched = store.resolve_ref(ref_obj.num, ref_obj.generation)?;
                     match &*fetched {
                         PDFObject::Array(arr) => arr.clone(),
                         _ => {
@@ -945,11 +932,7 @@ impl PDFDocument {
 
             let parent_for_kids = resolved_ref;
             for kid in kids_array.iter().rev() {
-                stack.push((
-                    Arc::new((**kid).clone()),
-                    None,
-                    parent_for_kids,
-                ));
+                stack.push((Arc::new((**kid).clone()), None, parent_for_kids));
             }
         }
 
@@ -1786,24 +1769,27 @@ impl PDFDocument {
             None => return Ok(None),
         };
 
-        let content_streams: Vec<(std::collections::HashMap<String, PDFObject>, Vec<u8>)> = match &*contents_obj {
-            PDFObject::Stream { dict, data } => vec![(dict.clone(), data.clone())],
-            PDFObject::Array(arr) => {
-                let mut out = Vec::new();
-                for item in arr.iter() {
-                    match &*store.resolve_if_ref(item)? {
-                        PDFObject::Stream { dict, data } => {
-                            out.push((dict.clone(), data.clone()));
+        let content_streams: Vec<(std::collections::HashMap<String, PDFObject>, Vec<u8>)> =
+            match &*contents_obj {
+                PDFObject::Stream { dict, data } => vec![(dict.clone(), data.clone())],
+                PDFObject::Array(arr) => {
+                    let mut out = Vec::new();
+                    for item in arr.iter() {
+                        match &*store.resolve_if_ref(item)? {
+                            PDFObject::Stream { dict, data } => {
+                                out.push((dict.clone(), data.clone()));
+                            }
+                            _ => {
+                                return Err(PDFError::Generic(
+                                    "Contents array contains non-stream object".into(),
+                                ));
+                            }
                         }
-                        _ => return Err(PDFError::Generic(
-                            "Contents array contains non-stream object".into(),
-                        )),
                     }
+                    out
                 }
-                out
-            }
-            _ => return Ok(None),
-        };
+                _ => return Ok(None),
+            };
 
         // Decode each fragment and build ContentFragment metadata.
         let mut fragment_pairs: Vec<(Vec<u8>, ContentFragment)> = Vec::new();
@@ -1861,10 +1847,10 @@ impl PDFDocument {
         opts: &super::content_edit::FindOptions,
     ) -> PDFResult<()> {
         use super::content_edit::{
-            ContentFragment, EditableContentStream, TextRunLocator,
-            serialize_hex_string, serialize_operation,
+            ContentFragment, EditableContentStream, TextRunLocator, serialize_hex_string,
+            serialize_operation,
         };
-        use super::content_stream::{load_fonts_from_resources, OpCode};
+        use super::content_stream::{OpCode, load_fonts_from_resources};
         use super::decode;
 
         let page = self.get_page(page_index)?;
@@ -1880,8 +1866,11 @@ impl PDFDocument {
 
         // (ref, stream_dict, raw_data) per fragment.
         // ref is None for direct objects (cannot be delta-modified).
-        let mut stream_info: Vec<(Option<Ref>, std::collections::HashMap<String, PDFObject>, Vec<u8>)> =
-            Vec::new();
+        let mut stream_info: Vec<(
+            Option<Ref>,
+            std::collections::HashMap<String, PDFObject>,
+            Vec<u8>,
+        )> = Vec::new();
 
         match &*contents_obj {
             PDFObject::Stream { dict, data } => {
@@ -1898,7 +1887,7 @@ impl PDFDocument {
                         _ => {
                             return Err(PDFError::Generic(
                                 "Contents array contains non-stream object".into(),
-                            ))
+                            ));
                         }
                     }
                 }
@@ -1950,22 +1939,22 @@ impl PDFDocument {
 
         // ── 5. Get the font for this op and build inverse map ─────────
         let op = &ecs.ops[m.op_index];
-        let op_code = op.op.as_ref().ok_or_else(|| {
-            PDFError::Generic("matched operation has no operator".into())
-        })?;
+        let op_code = op
+            .op
+            .as_ref()
+            .ok_or_else(|| PDFError::Generic("matched operation has no operator".into()))?;
         match op_code {
             OpCode::ShowText => {}
             _ => {
                 return Err(PDFError::Generic(
                     "v1 only supports replacing Tj operators".into(),
-                ))
+                ));
             }
         }
 
         // Find the font by scanning backward from the matched op.
-        let font_name = Self::find_font_name_for_op(&ecs, m.op_index).ok_or_else(|| {
-            PDFError::Generic("no font found for matched text operation".into())
-        })?;
+        let font_name = Self::find_font_name_for_op(&ecs, m.op_index)
+            .ok_or_else(|| PDFError::Generic("no font found for matched text operation".into()))?;
         let font = fonts.get(&font_name).ok_or_else(|| {
             PDFError::Generic(format!("font \"{font_name}\" not found in page resources"))
         })?;
@@ -1975,9 +1964,9 @@ impl PDFDocument {
                 "v1 does not support text replacement in CID fonts".into(),
             ));
         }
-        let inverse = font.build_inverse_map().ok_or_else(|| {
-            PDFError::Generic("failed to build inverse encoding map".into())
-        })?;
+        let inverse = font
+            .build_inverse_map()
+            .ok_or_else(|| PDFError::Generic("failed to build inverse encoding map".into()))?;
         if !font.can_encode(&inverse, replace) {
             return Err(PDFError::Generic(
                 "replacement text contains characters not encodable in this font".into(),
@@ -1991,9 +1980,7 @@ impl PDFDocument {
             .collect_runs()
             .into_iter()
             .find(|r| r.op_index == m.op_index)
-            .ok_or_else(|| {
-                PDFError::Generic("matched op_index has no text run".into())
-            })?;
+            .ok_or_else(|| PDFError::Generic("matched op_index has no text run".into()))?;
         let chars: Vec<char> = run.decoded.chars().collect();
         let prefix: String = chars[..m.char_range.start].iter().collect();
         let suffix: String = chars[m.char_range.end..].iter().collect();
@@ -2023,9 +2010,7 @@ impl PDFDocument {
         // For simplicity, include all fragments that belong to the affected stream_index.
         let affected_stream_index = ecs.ops[m.op_index].stream_index;
         let affected_ref = stream_info[affected_stream_index].0.ok_or_else(|| {
-            PDFError::Generic(
-                "content stream is a direct object; cannot modify via delta".into(),
-            )
+            PDFError::Generic("content stream is a direct object; cannot modify via delta".into())
         })?;
 
         // Build original stream object for the affected fragment.
@@ -2058,11 +2043,8 @@ impl PDFDocument {
         };
 
         // ── 11. Create and execute the command ────────────────────────
-        let cmd = ReplaceTextCommand::new(vec![(
-            affected_ref,
-            original_stream,
-            replacement_stream,
-        )]);
+        let cmd =
+            ReplaceTextCommand::new(vec![(affected_ref, original_stream, replacement_stream)]);
         self.execute_command(Box::new(cmd))
     }
 
@@ -3550,8 +3532,8 @@ startxref
         }
 
         let update = doc
-                .incremental_update(&original)
-                .expect("update should serialize");
+            .incremental_update(&original)
+            .expect("update should serialize");
         let mut saved = original;
         saved.extend_from_slice(&update);
         let mut reopened = PDFDocument::open(saved).expect("saved PDF should reopen");
@@ -3573,11 +3555,13 @@ startxref
     #[test]
     fn set_info_creates_and_round_trips() {
         let original = create_minimal_pdf();
-        assert!(PDFDocument::open(original.clone())
-            .unwrap()
-            .document_info()
-            .unwrap()
-            .is_none());
+        assert!(
+            PDFDocument::open(original.clone())
+                .unwrap()
+                .document_info()
+                .unwrap()
+                .is_none()
+        );
 
         let mut doc = PDFDocument::open(original.clone()).expect("open");
         let title_val = SetInfoCommand::encode_info_string("Test Title");
@@ -3614,20 +3598,16 @@ startxref
             _ => panic!("info must be a dict after redo"),
         }
 
-        let update = doc
-                .incremental_update(&original)
-                .expect("serialize");
+        let update = doc.incremental_update(&original).expect("serialize");
         let mut saved = original;
         saved.extend_from_slice(&update);
         let mut reopened = PDFDocument::open(saved).expect("reopen");
         let info3 = reopened.document_info().expect("info").unwrap();
         match info3.as_ref() {
-            PDFObject::Dictionary(d) => {
-                match &d["Title"] {
-                    PDFObject::String(s) => assert_eq!(s.as_slice(), b"Test Title"),
-                    other => panic!("Title after reopen: {other:?}"),
-                }
-            }
+            PDFObject::Dictionary(d) => match &d["Title"] {
+                PDFObject::String(s) => assert_eq!(s.as_slice(), b"Test Title"),
+                other => panic!("Title after reopen: {other:?}"),
+            },
             _ => panic!("info must be a dict after reopen"),
         }
     }
@@ -3637,7 +3617,8 @@ startxref
         let original = create_minimal_pdf();
         let mut doc = PDFDocument::open(original).expect("open");
         let val = SetInfoCommand::encode_info_string("中文标题");
-        doc.set_info(vec![("Title".into(), Some(val))]).expect("set_info");
+        doc.set_info(vec![("Title".into(), Some(val))])
+            .expect("set_info");
         let info = doc.document_info().unwrap().unwrap();
         // document_info returns the whole /Info dict.
         let PDFObject::Dictionary(d) = info.as_ref() else {
@@ -3758,7 +3739,7 @@ startxref
             559\n\
             %%EOF\n\n\
             "
-            .to_vec()
+        .to_vec()
     }
 
     #[test]
@@ -3848,8 +3829,7 @@ startxref
             .expect("update should serialize");
         let mut saved = original;
         saved.extend_from_slice(&update);
-        let mut reopened =
-            PDFDocument::open(saved).expect("saved PDF should reopen");
+        let mut reopened = PDFDocument::open(saved).expect("saved PDF should reopen");
         assert_eq!(reopened.page_count().unwrap(), 3);
     }
 

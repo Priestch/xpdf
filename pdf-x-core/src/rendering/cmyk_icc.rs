@@ -168,10 +168,19 @@ mod tests {
     #[test]
     fn test_cmyk_polynomial_fallback() {
         // White (no ink)
-        assert_eq!(cmyk_polynomial_fallback(0.0, 0.0, 0.0, 0.0), (255, 255, 255));
+        assert_eq!(
+            cmyk_polynomial_fallback(0.0, 0.0, 0.0, 0.0),
+            (255, 255, 255)
+        );
         // K=100% gives a dark color
         let (r, g, b) = cmyk_polynomial_fallback(0.0, 0.0, 0.0, 1.0);
-        assert!(r < 60 && g < 60 && b < 60, "K=100% should be near-black: ({},{},{})", r, g, b);
+        assert!(
+            r < 60 && g < 60 && b < 60,
+            "K=100% should be near-black: ({},{},{})",
+            r,
+            g,
+            b
+        );
     }
 
     /// Clamping: inputs outside [0,1] must not produce invalid u8.

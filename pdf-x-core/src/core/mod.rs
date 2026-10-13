@@ -43,9 +43,12 @@ pub use byte_source::{
     BaseStreamSource, ByteSource, Loadable, MemoryByteSource, Need, StepErr, drive,
 };
 pub use cmap::CMap;
-pub use content_edit::{ContentFragment, EditableContentStream, FindOptions, TextMatch, TextRunLocator};
+pub use content_edit::{
+    ContentFragment, EditableContentStream, FindOptions, TextMatch, TextRunLocator,
+};
 pub use content_stream::{
-    ContentStreamEvaluator, OpCode, Operation, TextItem, decode_text_with_font, load_fonts_from_resources,
+    ContentStreamEvaluator, OpCode, Operation, TextItem, decode_text_with_font,
+    load_fonts_from_resources,
 };
 pub use crypto::{
     AES128Cipher, AES256Cipher, ARC4Cipher, PDF17, PDF20, PDFPasswordAlgorithm, calculate_md5,

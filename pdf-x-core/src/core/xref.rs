@@ -1428,9 +1428,7 @@ impl XRef {
                 // The `pending_refs` cycle guard (above) prevents infinite recursion.
                 if let PDFObject::Stream { ref dict, ref data } = object {
                     if let Some(PDFObject::Ref(length_ref)) = dict.get("Length") {
-                        if let Ok(length_obj) =
-                            self.fetch(length_ref.num, length_ref.generation)
-                        {
+                        if let Ok(length_obj) = self.fetch(length_ref.num, length_ref.generation) {
                             if let PDFObject::Number(n) = length_obj.as_ref() {
                                 let declared_len = *n as usize;
                                 if declared_len != data.len() {
@@ -1438,10 +1436,7 @@ impl XRef {
                                     // offset. The stream data starts after "stream\n"
                                     // (or "stream\r\n") in the raw bytes at offset_value.
                                     if let Ok(corrected) = self
-                                        .reread_stream_bytes(
-                                            offset_value as usize,
-                                            declared_len,
-                                        )
+                                        .reread_stream_bytes(offset_value as usize, declared_len)
                                     {
                                         object = PDFObject::Stream {
                                             dict: dict.clone(),
@@ -1497,14 +1492,12 @@ impl XRef {
     /// Scans past `N G obj << ... >> stream\n` to locate the stream data start,
     /// then reads exactly `declared_len` bytes. This corrects streams whose
     /// indirect `/Length` was not available during initial parsing.
-    fn reread_stream_bytes(
-        &self,
-        obj_offset: usize,
-        declared_len: usize,
-    ) -> PDFResult<Vec<u8>> {
+    fn reread_stream_bytes(&self, obj_offset: usize, declared_len: usize) -> PDFResult<Vec<u8>> {
         let stream_len = self.source.length();
         if obj_offset >= stream_len {
-            return Err(PDFError::Generic("reread_stream_bytes: offset out of bounds".into()));
+            return Err(PDFError::Generic(
+                "reread_stream_bytes: offset out of bounds".into(),
+            ));
         }
         let available = stream_len - obj_offset as usize;
         let sub = self.source.make_sub_stream(obj_offset, available)?;

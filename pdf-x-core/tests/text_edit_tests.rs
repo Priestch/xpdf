@@ -79,8 +79,8 @@ fn make_identity_fragments(
 #[ignore]
 fn identity_tracemonkey_page0() {
     let path = fixtures_dir().join("pdfs").join("tracemonkey.pdf");
-    let fragments = get_page_content_stream_bytes(&path, 0)
-        .expect("should read tracemonkey page 0 content");
+    let fragments =
+        get_page_content_stream_bytes(&path, 0).expect("should read tracemonkey page 0 content");
 
     let pairs = make_identity_fragments(&fragments);
     let ecs = pdf_x_core::core::content_edit::EditableContentStream::build(&pairs)
@@ -109,8 +109,8 @@ fn identity_tracemonkey_page0() {
 #[test]
 fn identity_basicapi_page0() {
     let path = fixtures_dir().join("pdfs").join("basicapi.pdf");
-    let fragments = get_page_content_stream_bytes(&path, 0)
-        .expect("should read basicapi page 0 content");
+    let fragments =
+        get_page_content_stream_bytes(&path, 0).expect("should read basicapi page 0 content");
 
     let pairs = make_identity_fragments(&fragments);
     let ecs = pdf_x_core::core::content_edit::EditableContentStream::build(&pairs)
@@ -197,8 +197,7 @@ startxref
 #[test]
 fn replace_text_minimal_pdf() {
     let pdf_bytes = make_minimal_text_pdf();
-    let mut doc = pdf_x_core::core::PDFDocument::open(pdf_bytes)
-        .expect("should open minimal PDF");
+    let mut doc = pdf_x_core::core::PDFDocument::open(pdf_bytes).expect("should open minimal PDF");
 
     // Verify initial text.
     let before = doc
@@ -227,8 +226,7 @@ fn replace_text_minimal_pdf() {
 #[test]
 fn replace_text_undo_redo() {
     let pdf_bytes = make_minimal_text_pdf();
-    let mut doc = pdf_x_core::core::PDFDocument::open(pdf_bytes)
-        .expect("should open minimal PDF");
+    let mut doc = pdf_x_core::core::PDFDocument::open(pdf_bytes).expect("should open minimal PDF");
 
     doc.replace_text(
         0,
@@ -263,12 +261,11 @@ fn replace_text_undo_redo() {
 #[ignore]
 fn splice_consistency_tracemonkey() {
     let path = fixtures_dir().join("pdfs").join("tracemonkey.pdf");
-    let fragments = get_page_content_stream_bytes(&path, 0)
-        .expect("should read tracemonkey page 0 content");
+    let fragments =
+        get_page_content_stream_bytes(&path, 0).expect("should read tracemonkey page 0 content");
 
     let pairs = make_identity_fragments(&fragments);
-    let mut ecs = pdf_x_core::core::content_edit::EditableContentStream::build(&pairs)
-        .unwrap();
+    let mut ecs = pdf_x_core::core::content_edit::EditableContentStream::build(&pairs).unwrap();
 
     // Find a text operation to replace.
     let op_idx = ecs.ops.iter().position(|op| {
@@ -281,8 +278,8 @@ fn splice_consistency_tracemonkey() {
     };
 
     // Replace the text op with a minimal hex string.
-    use pdf_x_core::core::content_edit::{serialize_hex_string, serialize_operation};
     use pdf_x_core::core::OpCode;
+    use pdf_x_core::core::content_edit::{serialize_hex_string, serialize_operation};
     let replacement = serialize_operation(OpCode::ShowText, &serialize_hex_string(b"X"));
 
     ecs.replace_op_bytes(op_idx, replacement);
@@ -310,8 +307,7 @@ fn splice_consistency_tracemonkey() {
 #[test]
 fn replace_text_delta_persists() {
     let pdf_bytes = make_minimal_text_pdf();
-    let mut doc = pdf_x_core::core::PDFDocument::open(pdf_bytes)
-        .expect("should open minimal PDF");
+    let mut doc = pdf_x_core::core::PDFDocument::open(pdf_bytes).expect("should open minimal PDF");
 
     doc.replace_text(
         0,
@@ -348,9 +344,7 @@ fn replace_text_no_match_is_noop() {
     assert!(result.is_ok(), "no-match should be Ok(no-op)");
 
     // Verify text unchanged.
-    let text = doc
-        .extract_text_from_page_as_string(0)
-        .unwrap();
+    let text = doc.extract_text_from_page_as_string(0).unwrap();
     assert!(text.contains("Hello World"));
 }
 
@@ -399,7 +393,12 @@ fn replace_text_flate_stream() {
     // basicapi may use TJ (not Tj) - v1 only supports Tj.
     // Gracefully skip if replace_text rejects the op type.
     if doc
-        .replace_text(0, &needle, &replacement, &pdf_x_core::core::FindOptions::default())
+        .replace_text(
+            0,
+            &needle,
+            &replacement,
+            &pdf_x_core::core::FindOptions::default(),
+        )
         .is_err()
     {
         return; // fixture uses TJ - skip

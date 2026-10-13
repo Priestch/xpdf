@@ -132,58 +132,94 @@ fn all_fixtures() -> Vec<Fixture> {
         // --- Original fixtures ---
         Fixture {
             path: fd.join("basicapi.pdf"),
-            page: 0, w: 595.28, h: 841.89, name: "basicapi",
+            page: 0,
+            w: 595.28,
+            h: 841.89,
+            name: "basicapi",
         },
         Fixture {
             path: fd.join("tracemonkey.pdf"),
-            page: 0, w: 612.0, h: 792.0, name: "tracemonkey",
+            page: 0,
+            w: 612.0,
+            h: 792.0,
+            name: "tracemonkey",
         },
         // --- Type3 fonts ---
         Fixture {
             path: fd.join("simpletype3font.pdf"),
-            page: 0, w: 612.0, h: 792.0, name: "type3_simple",
+            page: 0,
+            w: 612.0,
+            h: 792.0,
+            name: "type3_simple",
         },
         Fixture {
             path: hd.join("font_type3_filled_glyphs.pdf"),
-            page: 0, w: 612.0, h: 792.0, name: "type3_filled",
+            page: 0,
+            w: 612.0,
+            h: 792.0,
+            name: "type3_filled",
         },
         // --- CJK / CID fonts ---
         Fixture {
             path: hd.join("font_cid_1.pdf"),
-            page: 0, w: 612.0, h: 792.0, name: "cid_1",
+            page: 0,
+            w: 612.0,
+            h: 792.0,
+            name: "cid_1",
         },
         // --- Shading ---
         Fixture {
             path: hd.join("pattern_shading_type0_7.pdf"),
-            page: 0, w: 612.0, h: 792.0, name: "shading_axial",
+            page: 0,
+            w: 612.0,
+            h: 792.0,
+            name: "shading_axial",
         },
         Fixture {
             path: hd.join("pattern_shading_type2_1.pdf"),
-            page: 0, w: 612.0, h: 792.0, name: "shading_radial",
+            page: 0,
+            w: 612.0,
+            h: 792.0,
+            name: "shading_radial",
         },
         // --- Tiling patterns ---
         Fixture {
             path: hd.join("pattern_tiling_simple.pdf"),
-            page: 0, w: 612.0, h: 792.0, name: "tiling_simple",
+            page: 0,
+            w: 612.0,
+            h: 792.0,
+            name: "tiling_simple",
         },
         // --- Transparency / soft masks ---
         Fixture {
             path: hd.join("fireworks.pdf"),
-            page: 0, w: 612.0, h: 792.0, name: "fireworks",
+            page: 0,
+            w: 612.0,
+            h: 792.0,
+            name: "fireworks",
         },
         Fixture {
             path: hd.join("mask_alpha.pdf"),
-            page: 0, w: 612.0, h: 792.0, name: "mask_alpha",
+            page: 0,
+            w: 612.0,
+            h: 792.0,
+            name: "mask_alpha",
         },
         // --- CMYK images ---
         Fixture {
             path: hd.join("image_cmyk_jpg.pdf"),
-            page: 0, w: 612.0, h: 792.0, name: "cmyk_jpg",
+            page: 0,
+            w: 612.0,
+            h: 792.0,
+            name: "cmyk_jpg",
         },
         // --- Inline images ---
         Fixture {
             path: hd.join("image_inline_2.pdf"),
-            page: 0, w: 612.0, h: 792.0, name: "inline_img",
+            page: 0,
+            w: 612.0,
+            h: 792.0,
+            name: "inline_img",
         },
     ]
 }
@@ -267,7 +303,14 @@ fn ops_inline_img() {
 #[test]
 fn snapshot_basicapi_page0() {
     let f = &all_fixtures()[0];
-    run_recording_snapshot(&f.path, f.page, &format!("dev_{}.txt", f.name), f.w, f.h, None);
+    run_recording_snapshot(
+        &f.path,
+        f.page,
+        &format!("dev_{}.txt", f.name),
+        f.w,
+        f.h,
+        None,
+    );
 }
 
 #[test]
@@ -320,12 +363,8 @@ fn liberation_ttf_resolver_fn(base_font: &str) -> Option<Vec<u8>> {
         || lower.contains("medi")
         || lower.contains("demibold")
         || lower.contains("semibold");
-    let italic = lower.contains("italic")
-        || lower.contains("oblique")
-        || lower.contains("slant");
-    let mono = lower.contains("mono")
-        || lower.contains("courier")
-        || lower.contains("typewriter");
+    let italic = lower.contains("italic") || lower.contains("oblique") || lower.contains("slant");
+    let mono = lower.contains("mono") || lower.contains("courier") || lower.contains("typewriter");
     let serif = lower.contains("times")
         || lower.contains("roman")
         || lower.contains("serif")
@@ -333,7 +372,13 @@ fn liberation_ttf_resolver_fn(base_font: &str) -> Option<Vec<u8>> {
         || lower.contains("garamond")
         || lower.contains("book")
         || lower.contains("palatino");
-    let family = if mono { 2 } else if serif { 1 } else { 0 };
+    let family = if mono {
+        2
+    } else if serif {
+        1
+    } else {
+        0
+    };
     let style = match (bold, italic) {
         (true, true) => 3,
         (true, false) => 1,
@@ -341,12 +386,24 @@ fn liberation_ttf_resolver_fn(base_font: &str) -> Option<Vec<u8>> {
         (false, false) => 0,
     };
     const FILES: [[&str; 4]; 3] = [
-        ["LiberationSans-Regular.ttf", "LiberationSans-Bold.ttf",
-         "LiberationSans-Italic.ttf", "LiberationSans-BoldItalic.ttf"],
-        ["LiberationSerif-Regular.ttf", "LiberationSerif-Bold.ttf",
-         "LiberationSerif-Italic.ttf", "LiberationSerif-BoldItalic.ttf"],
-        ["LiberationMono-Regular.ttf", "LiberationMono-Bold.ttf",
-         "LiberationMono-Italic.ttf", "LiberationMono-BoldItalic.ttf"],
+        [
+            "LiberationSans-Regular.ttf",
+            "LiberationSans-Bold.ttf",
+            "LiberationSans-Italic.ttf",
+            "LiberationSans-BoldItalic.ttf",
+        ],
+        [
+            "LiberationSerif-Regular.ttf",
+            "LiberationSerif-Bold.ttf",
+            "LiberationSerif-Italic.ttf",
+            "LiberationSerif-BoldItalic.ttf",
+        ],
+        [
+            "LiberationMono-Regular.ttf",
+            "LiberationMono-Bold.ttf",
+            "LiberationMono-Italic.ttf",
+            "LiberationMono-BoldItalic.ttf",
+        ],
     ];
     let filename = FILES[family][style];
     std::fs::read(std::path::Path::new(dir).join(filename)).ok()
@@ -355,65 +412,142 @@ fn liberation_ttf_resolver_fn(base_font: &str) -> Option<Vec<u8>> {
 #[test]
 fn snapshot_tracemonkey_page0() {
     let f = &all_fixtures()[1];
-    run_recording_snapshot(&f.path, f.page, &format!("dev_{}.txt", f.name), f.w, f.h, None);
+    run_recording_snapshot(
+        &f.path,
+        f.page,
+        &format!("dev_{}.txt", f.name),
+        f.w,
+        f.h,
+        None,
+    );
 }
 
 #[test]
 fn snapshot_type3_simple() {
     let f = &all_fixtures()[2];
-    run_recording_snapshot(&f.path, f.page, &format!("dev_{}.txt", f.name), f.w, f.h, None);
+    run_recording_snapshot(
+        &f.path,
+        f.page,
+        &format!("dev_{}.txt", f.name),
+        f.w,
+        f.h,
+        None,
+    );
 }
 
 #[test]
 fn snapshot_type3_filled() {
     let f = &all_fixtures()[3];
-    run_recording_snapshot(&f.path, f.page, &format!("dev_{}.txt", f.name), f.w, f.h, None);
+    run_recording_snapshot(
+        &f.path,
+        f.page,
+        &format!("dev_{}.txt", f.name),
+        f.w,
+        f.h,
+        None,
+    );
 }
 
 #[test]
 fn snapshot_cid_1() {
     let f = &all_fixtures()[4];
-    run_recording_snapshot(&f.path, f.page, &format!("dev_{}.txt", f.name), f.w, f.h, None);
+    run_recording_snapshot(
+        &f.path,
+        f.page,
+        &format!("dev_{}.txt", f.name),
+        f.w,
+        f.h,
+        None,
+    );
 }
 
 #[test]
 fn snapshot_shading_axial() {
     let f = &all_fixtures()[5];
-    run_recording_snapshot(&f.path, f.page, &format!("dev_{}.txt", f.name), f.w, f.h, None);
+    run_recording_snapshot(
+        &f.path,
+        f.page,
+        &format!("dev_{}.txt", f.name),
+        f.w,
+        f.h,
+        None,
+    );
 }
 
 #[test]
 fn snapshot_shading_radial() {
     let f = &all_fixtures()[6];
-    run_recording_snapshot(&f.path, f.page, &format!("dev_{}.txt", f.name), f.w, f.h, None);
+    run_recording_snapshot(
+        &f.path,
+        f.page,
+        &format!("dev_{}.txt", f.name),
+        f.w,
+        f.h,
+        None,
+    );
 }
 
 #[test]
 fn snapshot_tiling_simple() {
     let f = &all_fixtures()[7];
-    run_recording_snapshot(&f.path, f.page, &format!("dev_{}.txt", f.name), f.w, f.h, None);
+    run_recording_snapshot(
+        &f.path,
+        f.page,
+        &format!("dev_{}.txt", f.name),
+        f.w,
+        f.h,
+        None,
+    );
 }
 
 #[test]
 fn snapshot_fireworks() {
     let f = &all_fixtures()[8];
-    run_recording_snapshot(&f.path, f.page, &format!("dev_{}.txt", f.name), f.w, f.h, None);
+    run_recording_snapshot(
+        &f.path,
+        f.page,
+        &format!("dev_{}.txt", f.name),
+        f.w,
+        f.h,
+        None,
+    );
 }
 
 #[test]
 fn snapshot_mask_alpha() {
     let f = &all_fixtures()[9];
-    run_recording_snapshot(&f.path, f.page, &format!("dev_{}.txt", f.name), f.w, f.h, None);
+    run_recording_snapshot(
+        &f.path,
+        f.page,
+        &format!("dev_{}.txt", f.name),
+        f.w,
+        f.h,
+        None,
+    );
 }
 
 #[test]
 fn snapshot_cmyk_jpg() {
     let f = &all_fixtures()[10];
-    run_recording_snapshot(&f.path, f.page, &format!("dev_{}.txt", f.name), f.w, f.h, None);
+    run_recording_snapshot(
+        &f.path,
+        f.page,
+        &format!("dev_{}.txt", f.name),
+        f.w,
+        f.h,
+        None,
+    );
 }
 
 #[test]
 fn snapshot_inline_img() {
     let f = &all_fixtures()[11];
-    run_recording_snapshot(&f.path, f.page, &format!("dev_{}.txt", f.name), f.w, f.h, None);
+    run_recording_snapshot(
+        &f.path,
+        f.page,
+        &format!("dev_{}.txt", f.name),
+        f.w,
+        f.h,
+        None,
+    );
 }
