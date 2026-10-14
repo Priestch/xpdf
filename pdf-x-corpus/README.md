@@ -74,3 +74,18 @@ cargo run --manifest-path tools/diff-hayro/Cargo.toml --release -- [limit=25] [s
 - `pdf-x-corpus/diffs-hayro/*.png` — 3-panel diffs (hayro | diff | pdf-x) for
   pages at/above the significance threshold; review these, fix pdf-x bugs,
   re-run — the significant count should only go down.
+
+### Known hayro-side divergences (pdf-x is the correct side)
+
+Confirmed against pdf.js and/or MuPDF during triage — do not "fix" pdf-x
+for these:
+
+- **Lab color space** (custom/color_space_lab): pdf-x decodes a*/b*
+  range-aware per pdf.js LabCS; hayro hardcodes ±128 scaling.
+- **JPX photo resampling** (corpus/0344421, 0031730): pdf-x decodes
+  full-resolution and scales at draw time (pdf.js route); hayro downsamples
+  in the decoder (`target_resolution`).
+- **Luminosity soft masks with /TR** (pdfbox/1416): the design knocks the
+  photo to a faint watermark — MuPDF agrees with pdf-x (it even warns
+  "ignoring transfer function" and still matches); hayro paints the photo
+  at full opacity.
