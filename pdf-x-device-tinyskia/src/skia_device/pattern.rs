@@ -28,9 +28,11 @@ impl<'a> SkiaDevice<'a> {
             return Ok(false);
         }
 
-        let path = std::mem::replace(&mut self.path_builder, PathBuilder::new())
-            .finish()
-            .ok_or(PDFError::Generic("Invalid path".into()))?;
+        self.path_subpath_open = false;
+        let path = match std::mem::replace(&mut self.path_builder, PathBuilder::new()).finish() {
+            Some(path) => path,
+            None => return Ok(false),
+        };
 
         #[cfg(feature = "debug-logging")]
         trace_pattern_cell_fill(
@@ -96,10 +98,7 @@ impl<'a> SkiaDevice<'a> {
                 // only need to add the step-based translation.
                 let tile_tx = pattern_to_device[0] * (ix as f64 * x_step);
                 let tile_ty = pattern_to_device[3] * (iy as f64 * y_step);
-                let stamp_transform = Transform::from_translate(
-                    tile_tx as f32,
-                    tile_ty as f32,
-                );
+                let stamp_transform = Transform::from_translate(tile_tx as f32, tile_ty as f32);
                 let combined = cell_transform.pre_translate(stamp_transform.tx, stamp_transform.ty);
 
                 self.pixmap.draw_pixmap(

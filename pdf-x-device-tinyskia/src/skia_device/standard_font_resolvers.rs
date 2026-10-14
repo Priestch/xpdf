@@ -45,8 +45,7 @@ pub(crate) fn liberation_filename(base_font: &str) -> Option<&'static str> {
     let lower = base_font.to_ascii_lowercase();
 
     let symbol = lower.contains("symbol");
-    let dingbats = base_font == "ZapfDingbats"
-        || lower.contains("dingbat");
+    let dingbats = base_font == "ZapfDingbats" || lower.contains("dingbat");
     if symbol || dingbats {
         return None;
     }
@@ -82,7 +81,13 @@ pub(crate) fn liberation_filename(base_font: &str) -> Option<&'static str> {
         || lower.contains("palatino")
         || lower.contains("schoolbook");
 
-    let family = if mono { 2 } else if serif { 1 } else { 0 };
+    let family = if mono {
+        2
+    } else if serif {
+        1
+    } else {
+        0
+    };
     Some(LIBERATION_FILES[family][style])
 }
 
@@ -225,8 +230,7 @@ mod tests {
 
     #[test]
     fn liberation_resolver_reads_actual_files() {
-        let font_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../pdf-x-core/assets/fonts");
+        let font_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../pdf-x-core/assets/fonts");
         let resolver = liberation_ttf_resolver(&font_dir);
 
         // Should read actual TTF data.

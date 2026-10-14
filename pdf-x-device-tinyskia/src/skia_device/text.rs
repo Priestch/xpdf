@@ -386,16 +386,12 @@ impl<'a> SkiaDevice<'a> {
         } else {
             for &byte in text_bytes {
                 let ch = char::from(byte);
-                let pdf_w = self
-                    .font_cache
-                    .get(font_name)
-                    .and_then(|f| {
-                        f.pdf_widths
-                            .as_ref()
-                            .and_then(|w| w.get(byte as usize).copied())
-                    });
-                let glyph_width =
-                    pdf_w.unwrap_or_else(|| type1_font.glyph_width(ch) as f32);
+                let pdf_w = self.font_cache.get(font_name).and_then(|f| {
+                    f.pdf_widths
+                        .as_ref()
+                        .and_then(|w| w.get(byte as usize).copied())
+                });
+                let glyph_width = pdf_w.unwrap_or_else(|| type1_font.glyph_width(ch) as f32);
                 let mut spacing_user = char_spacing;
                 if byte == b' ' {
                     spacing_user += word_spacing;
@@ -420,9 +416,8 @@ impl<'a> SkiaDevice<'a> {
                                 .map(|f| f.type1_glyph_stretch(w, byte))
                         })
                         .unwrap_or(1.0);
-                    let transform = Transform::from_row(
-                        stretch, 0.0, 0.0, 1.0, current_x, current_y,
-                    );
+                    let transform =
+                        Transform::from_row(stretch, 0.0, 0.0, 1.0, current_x, current_y);
                     if let Some(path_transformed) = glyph_path.transform(transform) {
                         text_path_builder.push_path(&path_transformed);
                     }
@@ -816,16 +811,12 @@ impl<'a> SkiaDevice<'a> {
             } else {
                 for &byte in text_bytes {
                     let ch = char::from(byte);
-                    let pdf_w = self
-                        .font_cache
-                        .get(font_name)
-                        .and_then(|f| {
-                            f.pdf_widths
-                                .as_ref()
-                                .and_then(|w| w.get(byte as usize).copied())
-                        });
-                    let glyph_width =
-                        pdf_w.unwrap_or_else(|| type1_font.glyph_width(ch) as f32);
+                    let pdf_w = self.font_cache.get(font_name).and_then(|f| {
+                        f.pdf_widths
+                            .as_ref()
+                            .and_then(|w| w.get(byte as usize).copied())
+                    });
+                    let glyph_width = pdf_w.unwrap_or_else(|| type1_font.glyph_width(ch) as f32);
                     let mut spacing_user = char_spacing;
                     if byte == b' ' {
                         spacing_user += word_spacing;
@@ -847,9 +838,7 @@ impl<'a> SkiaDevice<'a> {
                                     .map(|f| f.type1_glyph_stretch(w, byte))
                             })
                             .unwrap_or(1.0);
-                        let transform = Transform::from_row(
-                            stretch, 0.0, 0.0, 1.0, current_x, 0.0,
-                        );
+                        let transform = Transform::from_row(stretch, 0.0, 0.0, 1.0, current_x, 0.0);
                         if let Some(t) = glyph_path.transform(transform) {
                             text_path.push_path(&t);
                         }

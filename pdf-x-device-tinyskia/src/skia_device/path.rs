@@ -5,17 +5,34 @@ use super::*;
 impl<'a> SkiaDevice<'a> {
     pub(super) fn begin_path(&mut self) {
         self.path_builder = PathBuilder::new();
+        self.path_subpath_open = false;
     }
 
     pub(super) fn move_to(&mut self, x: f64, y: f64) {
+        if !x.is_finite() || !y.is_finite() {
+            // NaN/inf coordinates (malformed charstrings) would poison the
+            // whole path: tiny-skia's finish() rejects paths whose bounds
+            // cannot be computed. Drop the segment.
+            self.path_subpath_open = false;
+            return;
+        }
         self.path_builder.move_to(x as f32, y as f32);
+        self.path_subpath_open = true;
     }
 
     pub(super) fn line_to(&mut self, x: f64, y: f64) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        self.ensure_subpath(x, y);
         self.path_builder.line_to(x as f32, y as f32);
     }
 
     pub(super) fn curve_to(&mut self, cp1x: f64, cp1y: f64, cp2x: f64, cp2y: f64, x: f64, y: f64) {
+        if ![cp1x, cp1y, cp2x, cp2y, x, y].iter().all(|v| v.is_finite()) {
+            return;
+        }
+        self.ensure_subpath(x, y);
         self.path_builder.cubic_to(
             cp1x as f32,
             cp1y as f32,
@@ -24,6 +41,18 @@ impl<'a> SkiaDevice<'a> {
             x as f32,
             y as f32,
         );
+    }
+
+    /// Dangling line/curve segments (no open subpath — e.g. a Type1
+    /// charstring whose outline starts with a line after `closepath`) would
+    /// make `PathBuilder::finish()` return None; implicitly open a subpath
+    /// at the target point instead, like the canvas 2D `lineTo`-as-`moveTo`
+    /// tolerance.
+    fn ensure_subpath(&mut self, x: f64, y: f64) {
+        if !self.path_subpath_open {
+            self.path_builder.move_to(x as f32, y as f32);
+            self.path_subpath_open = true;
+        }
     }
 
     pub(super) fn rect(&mut self, x: f64, y: f64, width: f64, height: f64) {
@@ -58,6 +87,9 @@ impl<'a> SkiaDevice<'a> {
 
     pub(super) fn close_path(&mut self) {
         self.path_builder.close();
+        // After a close there is no current point: a following line/curve
+        // needs an implicit move-to.
+        self.path_subpath_open = false;
     }
 
     pub(super) fn draw_path(
@@ -67,9 +99,12 @@ impl<'a> SkiaDevice<'a> {
         stroke_props: &StrokeProps,
     ) -> PDFResult<()> {
         // Take ownership of the path_builder and create a new one
-        let path = std::mem::replace(&mut self.path_builder, PathBuilder::new())
-            .finish()
-            .ok_or(PDFError::Generic("Invalid path".into()))?;
+        // (an empty or lone-move path paints nothing — not an error).
+        self.path_subpath_open = false;
+        let path = match std::mem::replace(&mut self.path_builder, PathBuilder::new()).finish() {
+            Some(path) => path,
+            None => return Ok(()),
+        };
 
         let transform = self.current_state().transform;
 
@@ -182,9 +217,12 @@ impl<'a> SkiaDevice<'a> {
 
     pub(super) fn clip_path(&mut self, rule: FillRule) -> PDFResult<()> {
         // Take ownership of the path_builder and create a new one
-        let path = std::mem::replace(&mut self.path_builder, PathBuilder::new())
-            .finish()
-            .ok_or(PDFError::Generic("Invalid path".into()))?;
+        // (an empty path clips nothing — not an error).
+        self.path_subpath_open = false;
+        let path = match std::mem::replace(&mut self.path_builder, PathBuilder::new()).finish() {
+            Some(path) => path,
+            None => return Ok(()),
+        };
 
         // Create the clip mask immediately using the current CTM
         // This ensures the mask is in the correct coordinate space
@@ -209,9 +247,11 @@ impl<'a> SkiaDevice<'a> {
     }
 
     pub(super) fn clip_stroke_path(&mut self, stroke_props: &StrokeProps) -> PDFResult<()> {
-        let path = std::mem::replace(&mut self.path_builder, PathBuilder::new())
-            .finish()
-            .ok_or(PDFError::Generic("Invalid path".into()))?;
+        self.path_subpath_open = false;
+        let path = match std::mem::replace(&mut self.path_builder, PathBuilder::new()).finish() {
+            Some(path) => path,
+            None => return Ok(()),
+        };
 
         let transform = self.current_state().transform;
         let Some(mut stroke_pixmap) = Pixmap::new(self.pixmap.width(), self.pixmap.height()) else {

@@ -25,8 +25,8 @@ mod offscreen;
 mod path;
 mod pattern;
 mod shading;
-mod state;
 pub mod standard_font_resolvers;
+mod state;
 mod text;
 mod type3;
 
@@ -1937,6 +1937,11 @@ pub struct SkiaDevice<'a> {
     pixmap: PixmapMut<'a>,
     state_stack: Vec<SkiaGraphicsState>,
     path_builder: PathBuilder,
+    /// Whether the builder has a current point (a subpath open for
+    /// continuation). tiny-skia's `finish()` rejects dangling line/curve
+    /// segments, so `line_to`/`curve_to` implicitly open a subpath when none
+    /// is open (canvas-style tolerance for malformed glyph outlines).
+    path_subpath_open: bool,
     pending_text_clip: Option<PathBuilder>,
     /// Font cache — borrowed from PDFDocument's font_cache so parsed fonts
     /// persist across renders. Keyed by resource name (e.g. "F1").
@@ -2086,6 +2091,7 @@ impl<'a> SkiaDevice<'a> {
             pixmap,
             state_stack: vec![SkiaGraphicsState::default()],
             path_builder: PathBuilder::new(),
+            path_subpath_open: false,
             pending_text_clip: None,
             font_cache,
             draw_count: 0,
