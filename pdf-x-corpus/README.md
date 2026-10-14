@@ -89,5 +89,16 @@ for these:
   /TR now (pdf-x gained it after the 1416 investigation; note MuPDF's
   local build ignores transfer functions entirely — do not use it to
   arbitrate /TR cases), but the luminance formula differs — pdf-x uses
-  gamma-space 0.299/0.587/0.114, hayro linear-light 0.2126/0.7152/0.0722
-  (~left 179 vs 201 on the minimal TR-invert test).
+  gamma-space 0.299/0.587/0.114 (pdf.js's choice), hayro linear-light
+  0.2126/0.7152/0.0722 (~left 179 vs 201 on the minimal TR-invert test).
+
+pdf-x-side quality gaps (measured vs MuPDF, hayro closer) — real but
+cosmetic, no content lost:
+
+- **Bilevel (CCITT scan) downsampling texture** (corpus/0755501 class):
+  identical layout/polarity, but pdf-x's gray-coverage texture correlates
+  0.853 with MuPDF vs hayro's 0.961 — the 1-bpp expansion + resize chain
+  produces a rougher AA pattern on downsampled fax scans.
+- **JPX photo resampling** also shows up as diffuse low-sig diffs on
+  photo-heavy pages (corpus/0411272: corr 0.984, ink mass equal —
+  structurally identical).
