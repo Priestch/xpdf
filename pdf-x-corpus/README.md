@@ -85,7 +85,9 @@ for these:
 - **JPX photo resampling** (corpus/0344421, 0031730): pdf-x decodes
   full-resolution and scales at draw time (pdf.js route); hayro downsamples
   in the decoder (`target_resolution`).
-- **Luminosity soft masks with /TR** (pdfbox/1416): the design knocks the
-  photo to a faint watermark — MuPDF agrees with pdf-x (it even warns
-  "ignoring transfer function" and still matches); hayro paints the photo
-  at full opacity.
+- **Luminosity soft-mask gamma** (pdfbox/1416, minor): both engines apply
+  /TR now (pdf-x gained it after the 1416 investigation; note MuPDF's
+  local build ignores transfer functions entirely — do not use it to
+  arbitrate /TR cases), but the luminance formula differs — pdf-x uses
+  gamma-space 0.299/0.587/0.114, hayro linear-light 0.2126/0.7152/0.0722
+  (~left 179 vs 201 on the minimal TR-invert test).

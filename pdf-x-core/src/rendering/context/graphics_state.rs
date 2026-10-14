@@ -332,6 +332,15 @@ impl<'a, D: Device> RenderingContext<'a, D> {
         } else {
             None
         };
+        // /TR transfer function, applied to the mask values (PDF §11.6.5.2;
+        // hayro applies it in draw_soft_mask — e.g. `{1 exch sub}` inverts
+        // the mask, which flips knock-out vs. keep regions).
+        let tr_function = smask_dict.get("TR").map(|tr| {
+            let mut resolver = self.resolver.take();
+            let f = parse_shading_function(tr, &mut resolver);
+            self.resolver = resolver;
+            f
+        });
 
         let group_ref = match smask_dict.get("G") {
             Some(g) => g.clone(),
@@ -420,8 +429,20 @@ impl<'a, D: Device> RenderingContext<'a, D> {
         // Restore resources
         self.resources = prev_resources;
 
-        // Extract mask and set it
+        // Extract mask and set it, with /TR applied to every mask value
         if let Some((mask_data, mw, mh)) = self.device.end_offscreen_as_mask(luminosity, backdrop) {
+            let mask_data = if let Some(tr) = tr_function {
+                mask_data
+                    .iter()
+                    .map(|v| {
+                        let out = tr.eval(*v as f64 / 255.0);
+                        let mapped = out.first().copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                        (mapped * 255.0 + 0.5) as u8
+                    })
+                    .collect()
+            } else {
+                mask_data
+            };
             let _ = self.device.set_soft_mask(Some((&mask_data, mw, mh)));
         }
         // Restore the original opacity
