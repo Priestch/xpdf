@@ -775,3 +775,82 @@ fn jbig2_images_expand_1bpc_samples() {
         "JPXDecode".to_string()
     ))));
 }
+
+#[test]
+fn calrgb_fill_matches_pdfjs_conversion() {
+    // Identity WhitePoint/Gamma/Matrix with /BlackPoint [50,50,50] (a
+    // torture-test parameter from pdfjs/calrgb): the conversion must run
+    // through the shared CalRGBCS port instead of painting black.
+    let cs = PDFObject::Array(smallvec![
+        Box::new(PDFObject::Name("CalRGB".to_string())),
+        Box::new(PDFObject::Dictionary(HashMap::from([
+            (
+                "WhitePoint".to_string(),
+                PDFObject::Array(smallvec![
+                    Box::new(PDFObject::Number(1.0)),
+                    Box::new(PDFObject::Number(1.0)),
+                    Box::new(PDFObject::Number(1.0)),
+                ]),
+            ),
+            (
+                "BlackPoint".to_string(),
+                PDFObject::Array(smallvec![
+                    Box::new(PDFObject::Number(50.0)),
+                    Box::new(PDFObject::Number(50.0)),
+                    Box::new(PDFObject::Number(50.0)),
+                ]),
+            ),
+        ]))),
+    ]);
+    let args = [
+        PDFObject::Number(1.0),
+        PDFObject::Number(0.0),
+        PDFObject::Number(0.0),
+    ];
+    let color =
+        color_from_color_space(&cs, &args, &mut None).expect("CalRGB fill color should convert");
+    // Pure red through the identity CalRGB ≈ red; before the fix this
+    // returned None and fills stayed black.
+    let Color::RGB(r, g, b) = color else {
+        panic!("expected RGB color, got {color:?}");
+    };
+    assert!(r > 0.9, "r={r}");
+    assert!(g < 0.1, "g={g}");
+    assert!(b < 0.1, "b={b}");
+}
+
+#[test]
+fn calgray_fill_matches_pdfjs_conversion() {
+    let cs = PDFObject::Array(smallvec![
+        Box::new(PDFObject::Name("CalGray".to_string())),
+        Box::new(PDFObject::Dictionary(HashMap::from([(
+            "WhitePoint".to_string(),
+            PDFObject::Array(smallvec![
+                Box::new(PDFObject::Number(1.0)),
+                Box::new(PDFObject::Number(1.0)),
+                Box::new(PDFObject::Number(1.0)),
+            ]),
+        )]))),
+    ]);
+    // pdf.js CalGrayCS: A=1 → L=1 → val = 295.8 − 40.8 = 255.
+    let color = color_from_color_space(&cs, &[PDFObject::Number(1.0)], &mut None)
+        .expect("CalGray fill color should convert");
+    let Color::Gray(v) = color else {
+        panic!("expected gray color, got {color:?}");
+    };
+    assert!((v - 1.0).abs() < 0.01, "v={v}");
+
+    // Invalid WhitePoint (Y≠1) is unusable per the pdf.js constructor.
+    let bad = PDFObject::Array(smallvec![
+        Box::new(PDFObject::Name("CalGray".to_string())),
+        Box::new(PDFObject::Dictionary(HashMap::from([(
+            "WhitePoint".to_string(),
+            PDFObject::Array(smallvec![
+                Box::new(PDFObject::Number(1.0)),
+                Box::new(PDFObject::Number(0.5)),
+                Box::new(PDFObject::Number(1.0)),
+            ]),
+        )]))),
+    ]);
+    assert!(color_from_color_space(&bad, &[PDFObject::Number(1.0)], &mut None).is_none());
+}

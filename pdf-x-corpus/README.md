@@ -139,3 +139,13 @@ sub-point MediaBox sliver fully black, pdf-x leaves it — one pixel row
 or column at the page boundary); and **QR/module edge smoothing**
 (0000157's 260×260 QR drawn at 62 pt: the image has no /Interpolate,
 pdf.js would draw nearest, pdf-x's downscale chain smooths it).)
+
+(Fixed 2026-10-16 after scaling to 100/category: **CalRGB/CalGray fill
+colors** — pdfjs/calrgb and calgray torture pages rendered fully black
+(81% sig) because `color_from_color_space` had no arm for either
+space, so every `sc`/`scn` kept the previous color. Added arms route
+through the shared pdf.js CalRGBCS port in `rendering/shading.rs` with
+constructor-identical parameter validation; CalGray uses the
+295.8·L^(1/3) − 40.8 formula. 81% → ~2% vs hayro, and mutool
+arbitration puts pdf-x on the correct side of the remaining delta —
+hayro's own CalRGB math is the outlier there.)

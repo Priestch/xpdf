@@ -1616,6 +1616,35 @@ pub(super) fn color_from_color_space(
                     l, a, b, xw, yw, zw, amin, amax, bmin, bmax,
                 ))
             }
+            Some(PDFObject::Name(name)) if name == "CalRGB" && arr.len() >= 2 => {
+                // Calibrated RGB fill/stroke colors. Validation follows the
+                // pdf.js CalRGBCS constructor (WhitePoint Y must be 1, X/Z
+                // non-negative; negative BlackPoint/Gamma fall back to
+                // defaults) and the conversion is the shared port of
+                // CalRGBCS.#toRgb in `rendering/shading.rs`.
+                let (white_point, black_point, gamma, matrix) = parse_calrgb_params(arr)?;
+                let r = extract_number(args, 0).ok()?;
+                let g = extract_number(args, 1).ok()?;
+                let b = extract_number(args, 2).ok()?;
+                let [rr, gg, bb] = crate::rendering::shading::calrgb_to_rgb(
+                    &[r, g, b],
+                    &white_point,
+                    &black_point,
+                    &gamma,
+                    &matrix,
+                );
+                Some(Color::RGB(rr, gg, bb))
+            }
+            Some(PDFObject::Name(name)) if name == "CalGray" && arr.len() >= 2 => {
+                // Calibrated gray — pdf.js CalGrayCS.#toRgb:
+                // AG = A^G, L = YW·AG, val = max(295.8·L^(1/3) − 40.8, 0).
+                let (white_point, gamma) = parse_calgray_params(arr)?;
+                let a = extract_number(args, 0).ok()?.clamp(0.0, 1.0);
+                let ag = a.powf(gamma);
+                let l = white_point[1] * ag;
+                let val = (295.8 * l.powf(1.0 / 3.0) - 40.8).max(0.0);
+                Some(Color::Gray((val / 255.0).min(1.0)))
+            }
             Some(PDFObject::Name(name)) if name == "Separation" && arr.len() >= 4 => {
                 // PDF spec §6.2.11: /None colorant shall not produce visible output.
                 let colorant_name = arr.get(1).and_then(|v| v.as_ref().as_name());
@@ -2493,6 +2522,10 @@ pub(super) fn image_color_space_obj_info(
                 name: Some("Separation"),
                 components: Some(1),
             },
+            Some(PDFObject::Name(name)) if name == "CalGray" => ImageColorSpaceInfo {
+                name: Some("DeviceGray"),
+                components: Some(1),
+            },
             Some(PDFObject::Name(name)) if name == "DeviceN" && arr.len() >= 2 => {
                 let components = match arr[1].as_ref() {
                     PDFObject::Array(names) => u8::try_from(names.len()).ok(),
@@ -2751,6 +2784,91 @@ pub(super) fn apply_predictor_from_parms(
 }
 
 /// Parse Lab color space parameters from the CS array.
+/// Parse and validate a `/CalRGB` color space's parameter dictionary.
+///
+/// Validation mirrors the pdf.js `CalRGBCS` constructor
+/// (`pdf.js/src/core/colorspace.js`): WhitePoint is required with
+/// `Y == 1` and `X, Z >= 0` (otherwise the space is unusable → `None`);
+/// a negative BlackPoint or Gamma component falls back to the default.
+pub(super) fn parse_calrgb_params(
+    cs_arr: &[Box<PDFObject>],
+) -> Option<([f64; 3], [f64; 3], [f64; 3], [f64; 9])> {
+    let PDFObject::Dictionary(d) = &*cs_arr[1] else {
+        return None;
+    };
+    let number_at = |arr: &PDFObject, idx: usize| -> Option<f64> {
+        arr.as_array().and_then(|a| a.get(idx))?.as_number()
+    };
+    let wp_obj = d.get("WhitePoint")?;
+    let white_point = [
+        number_at(wp_obj, 0)?,
+        number_at(wp_obj, 1)?,
+        number_at(wp_obj, 2)?,
+    ];
+    if white_point[0] < 0.0 || white_point[2] < 0.0 || white_point[1] != 1.0 {
+        return None;
+    }
+
+    let mut black_point = [0.0; 3];
+    if let Some(bp) = d.get("BlackPoint") {
+        let parsed = [number_at(bp, 0), number_at(bp, 1), number_at(bp, 2)];
+        if parsed.iter().all(|v| v.is_some_and(|v| v >= 0.0)) {
+            black_point = [parsed[0].unwrap(), parsed[1].unwrap(), parsed[2].unwrap()];
+        }
+    }
+
+    let mut gamma = [1.0; 3];
+    if let Some(g) = d.get("Gamma") {
+        let parsed = [number_at(g, 0), number_at(g, 1), number_at(g, 2)];
+        if parsed.iter().all(|v| v.is_some_and(|v| v >= 0.0)) {
+            gamma = [parsed[0].unwrap(), parsed[1].unwrap(), parsed[2].unwrap()];
+        }
+    }
+
+    let mut matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    if let Some(PDFObject::Array(m)) = d.get("Matrix") {
+        if m.len() >= 9 {
+            let vals: Vec<f64> = m.iter().filter_map(|v| v.as_number()).collect();
+            if vals.len() == 9 {
+                matrix.copy_from_slice(&vals);
+            }
+        }
+    }
+
+    Some((white_point, black_point, gamma, matrix))
+}
+
+/// Parse and validate a `/CalGray` color space's parameter dictionary.
+///
+/// Mirrors the pdf.js `CalGrayCS` constructor: WhitePoint required with
+/// `Y == 1`, `X, Z >= 0`; Gamma below 1 falls back to 1.
+pub(super) fn parse_calgray_params(cs_arr: &[Box<PDFObject>]) -> Option<([f64; 3], f64)> {
+    let PDFObject::Dictionary(d) = &*cs_arr[1] else {
+        return None;
+    };
+    let number_at = |arr: &PDFObject, idx: usize| -> Option<f64> {
+        arr.as_array().and_then(|a| a.get(idx))?.as_number()
+    };
+    let wp_obj = d.get("WhitePoint")?;
+    let white_point = [
+        number_at(wp_obj, 0)?,
+        number_at(wp_obj, 1)?,
+        number_at(wp_obj, 2)?,
+    ];
+    if white_point[0] < 0.0 || white_point[2] < 0.0 || white_point[1] != 1.0 {
+        return None;
+    }
+    let mut gamma = 1.0;
+    if let Some(g) = d.get("Gamma") {
+        if let Some(value) = number_at(g, 0) {
+            if value >= 1.0 {
+                gamma = value;
+            }
+        }
+    }
+    Some((white_point, gamma))
+}
+
 pub(super) fn parse_lab_params(cs_arr: &[Box<PDFObject>]) -> (f64, f64, f64, f64, f64, f64, f64) {
     let mut xw = 1.0;
     let mut yw = 1.0;
