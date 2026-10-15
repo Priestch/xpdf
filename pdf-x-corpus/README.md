@@ -34,8 +34,10 @@ cargo test -p pdf-x-corpus                   # run 2: must be green
 REPLACE=1 cargo test -p pdf-x-corpus         # after intentional changes: re-record, then re-run
 ```
 
-`--limit N` takes the first N non-ignored entries per category (pilot = 25;
-omit / `--limit 0` for the full ~1260).
+`--limit N` takes the first N non-ignored entries per category. Currently
+running at **100** (326 tests; 2026-10-16 — the first 100 per category pass
+triage with no new backlog, so `ignore_pdfx.txt` still holds the original 15).
+omit / `--limit 0` for the full ~1260.
 
 Downloads go through the local proxy if direct access fails:
 `http_proxy=http://127.0.0.1:1080 https_proxy=… python3 sync.py`.
