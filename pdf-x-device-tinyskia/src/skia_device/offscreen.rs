@@ -93,39 +93,34 @@ impl<'a> SkiaDevice<'a> {
             return Ok(());
         };
         let opacity = (opacity as f32).clamp(0.0, 1.0);
-        let clip_mask = self.get_clip_mask();
-        let clip_data = clip_mask.as_ref().map(|mask| mask.data().to_vec());
-        let src = self.pixmap.data_mut().to_vec();
-        let dst = self.pixmap.data_mut();
 
-        dst.copy_from_slice(&saved);
-        for (pixel_index, (src_px, dst_px)) in
-            src.chunks_exact(4).zip(dst.chunks_exact_mut(4)).enumerate()
-        {
-            let mask_alpha = clip_data
-                .as_ref()
-                .and_then(|data| data.get(pixel_index).copied())
-                .unwrap_or(255) as f32
-                / 255.0;
-            let group_alpha = opacity * mask_alpha;
-            let src_alpha = (src_px[3] as f32 / 255.0) * group_alpha;
-            if src_alpha <= 0.0 {
-                continue;
-            }
-            let inv_alpha = 1.0 - src_alpha;
-            dst_px[0] = (src_px[0] as f32 * group_alpha + dst_px[0] as f32 * inv_alpha)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            dst_px[1] = (src_px[1] as f32 * group_alpha + dst_px[1] as f32 * inv_alpha)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            dst_px[2] = (src_px[2] as f32 * group_alpha + dst_px[2] as f32 * inv_alpha)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            dst_px[3] = ((src_alpha + (dst_px[3] as f32 / 255.0) * inv_alpha) * 255.0)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-        }
+        // A transparency group is composited onto its backdrop with the
+        // blend mode in effect when the group was invoked (PDF §11.6.3;
+        // pdf.js canvas.js beginGroup/endGroup restores the BM around the
+        // group layer draw). The old hand-rolled SourceOver loop dropped
+        // /BM — e.g. corpus/0041790 stacks dozens of /Multiply and
+        // /SoftLight forms over the background shading, which rendered as
+        // plain covers instead of darkening blends.
+        let size = tiny_skia::IntSize::from_wh(self.pixmap.width(), self.pixmap.height())
+            .ok_or(PDFError::Generic("Failed to create IntSize".into()))?;
+        let layer_bytes = self.pixmap.data_mut().to_vec();
+        self.pixmap.data_mut().copy_from_slice(&saved);
+        let Some(layer) = Pixmap::from_vec(layer_bytes, size) else {
+            return Ok(());
+        };
+
+        let clip_mask = self.get_clip_mask();
+        let mut paint = tiny_skia::PixmapPaint::default();
+        paint.opacity = opacity;
+        paint.blend_mode = to_skia_blend_mode(self.current_state().blend_mode);
+        self.pixmap.draw_pixmap(
+            0,
+            0,
+            layer.as_ref(),
+            &paint,
+            Transform::identity(),
+            clip_mask.as_ref(),
+        );
 
         Ok(())
     }

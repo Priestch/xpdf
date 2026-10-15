@@ -101,3 +101,15 @@ Remaining pdf-x-side quality gap (cosmetic, no content lost):
 (Fixed 2026-10-15: the bilevel CCITT moiré class, corpus/0755501 —
 single-stage Catmull-Rom for ≤30M-px sources, box guard above that;
 MuPDF texture correlation 0.853 → 0.961, matching hayro.)
+
+(Fixed 2026-10-15: transparency-group blend modes + Type 4 tint
+transforms, corpus/0041790 et al. `end_offscreen_composite` composited
+every /Group form with SourceOver, dropping the /BM in effect at
+invocation — 0041790 stacks dozens of /Multiply and /SoftLight forms
+over a radial DeviceN background (9.8% → 1.2% sig vs hayro; 1416 42% →
+2.2%, 1570 41% → 2.5%, 0289093 p2 11% → 5%). Separately, the tint
+path's 8-operator Type 4 evaluator could not run the `index`/`roll`/
+`cvr` calculator programs real DeviceN spaces use (0041790 obj 1128);
+it now routes through the full PostScript evaluator in
+`rendering/shading.rs`. Remaining 0041790 delta is half-pixel columns
+at the MediaBox edge.)
