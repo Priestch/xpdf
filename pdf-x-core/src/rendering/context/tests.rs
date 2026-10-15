@@ -719,3 +719,59 @@ fn tint_type4_clamps_output_to_range() {
     let out = eval_tint_function(&function, &[0.0], 1).expect("eval failed");
     assert_eq!(out, vec![0.9]);
 }
+
+#[test]
+fn separation_image_samples_convert_through_tint() {
+    // A /Separation /Black image's samples are tint values: sample 1.0 must
+    // become black, not white (corpus/0289093 Im3 logo). Source: pdf.js
+    // colorSpace.getRgbBuffer for Separation images.
+    let cs = PDFObject::Array(smallvec![
+        Box::new(PDFObject::Name("Separation".to_string())),
+        Box::new(PDFObject::Name("Black".to_string())),
+        Box::new(PDFObject::Name("DeviceGray".to_string())),
+        Box::new(PDFObject::Dictionary(HashMap::from([
+            ("FunctionType".to_string(), PDFObject::Number(2.0)),
+            (
+                "C0".to_string(),
+                PDFObject::Array(smallvec![Box::new(PDFObject::Number(1.0))]),
+            ),
+            (
+                "C1".to_string(),
+                PDFObject::Array(smallvec![Box::new(PDFObject::Number(0.0))]),
+            ),
+        ]))),
+    ]);
+    let mut resolver_impl = TestResolver::new(HashMap::new());
+    let mut resolver: Option<&mut dyn PageResolver> = Some(&mut resolver_impl);
+    let rgb = expand_separation_cs(&[0, 255, 128], Some(&cs), &mut resolver)
+        .expect("separation samples should convert");
+    assert_eq!(rgb, vec![255, 255, 255, 0, 0, 0, 127, 127, 127]);
+}
+
+#[test]
+fn separation_image_reports_one_component() {
+    // Image dictionaries with /Separation color spaces have exactly one
+    // sample component (PDF §8.9.5); corpus/0289093 Im2 was rejected by the
+    // JPX decoder when it reported the alternate space's count.
+    let cs = PDFObject::Array(smallvec![
+        Box::new(PDFObject::Name("Separation".to_string())),
+        Box::new(PDFObject::Name("Black".to_string())),
+        Box::new(PDFObject::Name("DeviceCMYK".to_string())),
+        Box::new(PDFObject::Dictionary(HashMap::new())),
+    ]);
+    let info = image_color_space_obj_info(Some(&cs), &mut None);
+    assert_eq!(info.components, Some(1));
+}
+
+#[test]
+fn jbig2_images_expand_1bpc_samples() {
+    // JBIG2 decodes to packed 1-bpp bits exactly like CCITT — the expansion
+    // gate must accept it (corpus/0289093 Im3 was left packed and its SMask
+    // skipped because the smask path requires 8 bpc).
+    assert!(should_expand_1bpc_sampled_image(Some(&PDFObject::Name(
+        "JBIG2Decode".to_string()
+    ))));
+    assert!(!should_expand_1bpc_sampled_image(Some(&PDFObject::Name(
+        "JPXDecode".to_string()
+    ))));
+}

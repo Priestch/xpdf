@@ -2248,6 +2248,55 @@ fn indexed_base(
 }
 
 /// Resolve and expand an Indexed color space lookup table.
+/// Expand Separation/DeviceN image samples (tint values) through the tint
+/// transform to RGB, mirroring pdf.js's `getRgbBuffer` for those spaces
+/// (`pdf.js/src/core/colorspace.js` SeparationCS/DeviceNCS build an
+/// equivalent lookup table). Without this the device treats the samples as
+/// plain gray — e.g. a `/Separation /Black` bilevel logo paints white
+/// instead of black (corpus/0289093 Im3).
+///
+/// Requires 8-bpc sample data; returns `None` for any other color space so
+/// callers keep the original buffer.
+pub(super) fn expand_separation_cs(
+    data: &[u8],
+    cs_obj: Option<&PDFObject>,
+    resolver: &mut Option<&mut dyn PageResolver>,
+) -> Option<Vec<u8>> {
+    let resolved_cs = resolve_object_clone(cs_obj?.clone(), resolver)?;
+    let cs_arr = match &resolved_cs {
+        PDFObject::Array(a) => a,
+        _ => return None,
+    };
+    match cs_arr.first().map(|v| v.as_ref()) {
+        Some(PDFObject::Name(n)) if n == "Separation" || n == "DeviceN" => {}
+        _ => return None,
+    }
+
+    // Tint lookups only depend on the sample byte, so a 256-entry LUT
+    // amortizes the tint-transform evaluation.
+    let mut lut = [[0u8; 3]; 256];
+    let mut any_color = false;
+    for (sample, entry) in lut.iter_mut().enumerate() {
+        let args = [PDFObject::Number(sample as f64 / 255.0)];
+        if let Some(color) = color_from_color_space(&resolved_cs, &args, resolver) {
+            *entry = [color.r(), color.g(), color.b()];
+            any_color = true;
+        }
+    }
+    if !any_color {
+        // e.g. a /None colorant: no visible output — leave data untouched
+        // (the fill-color path handles that case for vector content).
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(data.len() * 3);
+    for &sample in data {
+        let [r, g, b] = lut[sample as usize];
+        out.extend_from_slice(&[r, g, b]);
+    }
+    Some(out)
+}
+
 pub(super) fn expand_indexed_cs(
     data: &[u8],
     cs_obj: Option<&PDFObject>,
@@ -2437,6 +2486,11 @@ pub(super) fn image_color_space_obj_info(
             }
             Some(PDFObject::Name(name)) if name == "Indexed" => ImageColorSpaceInfo {
                 name: Some("Indexed"),
+                components: Some(1),
+            },
+            // Separation has exactly one (tint) component (PDF §8.9.5).
+            Some(PDFObject::Name(name)) if name == "Separation" => ImageColorSpaceInfo {
+                name: Some("Separation"),
                 components: Some(1),
             },
             Some(PDFObject::Name(name)) if name == "DeviceN" && arr.len() >= 2 => {
@@ -3364,20 +3418,21 @@ pub(super) fn should_expand_1bpc_sampled_image(filter: Option<&PDFObject>) -> bo
         Some(PDFObject::Name(name)) => {
             matches!(
                 name.as_str(),
-                "FlateDecode" | "Fl" | "LZWDecode" | "LZW" | "CCITTFaxDecode" | "CCF"
+                "FlateDecode"
+                    | "Fl"
+                    | "LZWDecode"
+                    | "LZW"
+                    | "CCITTFaxDecode"
+                    | "CCF"
+                    // JBIG2 decodes to packed 1-bpp bits, like CCITT.
+                    | "JBIG2Decode"
             )
         }
         Some(PDFObject::Array(filters)) => filters.iter().all(|filter| {
             matches!(
                 filter.as_ref(),
                 PDFObject::Name(name)
-                    if !matches!(
-                        name.as_str(),
-                        "DCTDecode"
-                            | "DCT"
-                            | "JPXDecode"
-                            | "JBIG2Decode"
-                    )
+                    if !matches!(name.as_str(), "DCTDecode" | "DCT" | "JPXDecode")
             )
         }),
         _ => false,

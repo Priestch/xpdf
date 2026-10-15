@@ -44,14 +44,26 @@ pub(super) fn decode_jpx(
         let has_alpha = image.has_alpha();
         let decoded = image.decode().ok()?;
 
-        if pdf_components != color_components
-            && !(pdf_components == 3 && color_components == 3 && has_alpha)
-        {
-            return None;
-        }
+        // Component-count mismatch: pdf.js passes the PDF color space's
+        // component count into the decoder (openjpeg then decodes only the
+        // first N components). When the codestream carries more channels
+        // than the PDF expects, keep the first N instead of dropping the
+        // image; fewer channels decode as-is.
+        let (decoded, color_components) =
+            if !has_alpha && color_components as usize > pdf_components as usize {
+                let stride = color_components as usize;
+                let keep = pdf_components as usize;
+                let mut out = Vec::with_capacity(decoded.len() / stride * keep);
+                for sample in decoded.chunks_exact(stride) {
+                    out.extend_from_slice(&sample[..keep]);
+                }
+                (out, keep)
+            } else {
+                (decoded, color_components as usize)
+            };
 
         let decoded = if has_alpha && pdf_components == 3 && !options.smask_in_data {
-            let channels = color_components as usize + 1;
+            let channels = color_components + 1;
             let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
             for sample in decoded.chunks_exact(channels) {
                 rgb.extend_from_slice(&sample[..3]);

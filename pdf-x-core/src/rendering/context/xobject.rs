@@ -520,6 +520,22 @@ impl<'a, D: Device> RenderingContext<'a, D> {
             color_space_name
         };
 
+        // Separation/DeviceN images: samples are tint values that must run
+        // through the tint transform (pdf.js getRgbBuffer route). Requires
+        // 8-bpc data, i.e. after the 1-bpc expansion above.
+        let (decoded_data, color_space_name) = if decoded_bpc == 8 {
+            let cs_obj = xobject_dict.get("ColorSpace").cloned();
+            let mut resolver = self.resolver.take();
+            let result = expand_separation_cs(&decoded_data, cs_obj.as_ref(), &mut resolver);
+            self.resolver = resolver;
+            match result {
+                Some(rgb) => (rgb, Some("DeviceRGB")),
+                None => (decoded_data, color_space_name),
+            }
+        } else {
+            (decoded_data, color_space_name)
+        };
+
         // Handle Lab color space: convert L*a*b* → sRGB.
         let (decoded_data, color_space_name) =
             if let Some(PDFObject::Array(cs_arr)) = xobject_dict.get("ColorSpace") {

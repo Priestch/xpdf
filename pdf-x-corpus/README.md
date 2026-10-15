@@ -113,3 +113,17 @@ path's 8-operator Type 4 evaluator could not run the `index`/`roll`/
 it now routes through the full PostScript evaluator in
 `rendering/shading.rs`. Remaining 0041790 delta is half-pixel columns
 at the MediaBox edge.)
+
+(Fixed 2026-10-16: Separation/DeviceN image samples + bilevel soft
+masks, corpus/0289093 et al. Three stacked gaps: image samples in
+Separation spaces never ran the tint transform (treated as gray, so
+0289093's `/Separation /Black` JBIG2 logo painted white — p0 14.1% →
+6.2% sig vs hayro); the 1-bpc → 8-bpc expansion gate excluded
+JBIG2Decode, which also made the SMask path (requires 8 bpc) skip
+bilevel images entirely; and Separation images reported the alternate
+space's component count to the JPX decoder, which rejected the
+codestream on mismatch (pdf.js instead passes the expected count into
+the decoder — now a codestream with extra channels keeps the first N).
+pdfbox/1307 7.2% → 3.3%, pdfbox/692 max_delta 254 → 133. Remaining
+0289093 delta is a diffuse photo tone shift on the DeviceCMYK JPX
+background — same family as the JPX resampling divergence above.)
