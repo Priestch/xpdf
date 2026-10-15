@@ -127,3 +127,13 @@ the decoder — now a codestream with extra channels keeps the first N).
 pdfbox/1307 7.2% → 3.3%, pdfbox/692 max_delta 254 → 133. Remaining
 0289093 delta is a diffuse photo tone shift on the DeviceCMYK JPX
 background — same family as the JPX resampling divergence above.)
+
+(Classified 2026-10-16, remaining audit tail — no structural loss
+found, do not chase as bugs: **text antialiasing** (corpus/0917011
+4.6%: sparse glyph-edge gray pixels across dense text; the DCT photo
+itself matches after decode/resample verification); **fractional page
+edges** (0000157 p0 right column / p1 bottom row: hayro paints the
+sub-point MediaBox sliver fully black, pdf-x leaves it — one pixel row
+or column at the page boundary); and **QR/module edge smoothing**
+(0000157's 260×260 QR drawn at 62 pt: the image has no /Interpolate,
+pdf.js would draw nearest, pdf-x's downscale chain smooths it).)
