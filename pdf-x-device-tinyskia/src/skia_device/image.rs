@@ -262,10 +262,26 @@ impl<'a> SkiaDevice<'a> {
             && glyph_image_padding == 0
             && should_prefilter_downsample(&data, pixmap_width, pixmap_height, adjusted_transform)
         {
-            // MuPDF-style subsample + separable cubic. Catmull-Rom (hayro) was
-            // tried as a single-stage alternative but regressed image_inline_2
-            // vs mutool (~73.7% → ~71.0%); keep the MuPDF chain as default.
-            if !image.has_alpha {
+            // Bilevel images (fax/CCITT scans): the MuPDF chain's final
+            // narrow-support B-spline leaves periodic checkerboard aliasing
+            // on dense text scans (corpus/0755501). Keep the integer box
+            // subsample (bounds peak memory: 600-dpi A3 scans expand to
+            // ~140 MB of RGBA each and corpus_0076190 renders seven in
+            // parallel — a single-stage FIR from full resolution OOMs the
+            // test runner) but finish with a scaled-support Catmull-Rom FIR,
+            // which turns bilevel coverage into smooth gray without moiré.
+            let bilevel = image.original_bits_per_component == 1 && !image.has_alpha;
+            // Bilevel images skip the integer box subsample when feasible: the
+            // box stage itself aliases (checkerboard moiré on dense fax scans,
+            // corpus/0755501) and no final filter can undo it. Only sources
+            // beyond ~64M pixels (256 MB RGBA) pre-box once to bound memory
+            // (600-dpi A3 scans, corpus_0076190).
+            let skip_subsample =
+                bilevel && (pixmap_width as u64) * (pixmap_height as u64) <= 30_000_000;
+            // MuPDF-style integer box subsample (photo path). Catmull-Rom as
+            // the ONLY stage was tried but regressed image_inline_2 vs mutool
+            // (~73.7% → ~71.0%); keep the MuPDF subsampler for photos.
+            if !image.has_alpha && !skip_subsample {
                 let dest_width = (adjusted_transform.sx.hypot(adjusted_transform.ky)
                     * pixmap_width as f32)
                     .abs()
@@ -306,13 +322,24 @@ impl<'a> SkiaDevice<'a> {
                 .max(1.0) as u32;
 
             let original_data = std::mem::take(&mut data);
-            match mupdf_simple_resize_rgba(
-                original_data,
-                pixmap_width,
-                pixmap_height,
-                dest_width,
-                dest_height,
-            ) {
+            let resized = if bilevel {
+                catmull_rom_resize_rgba(
+                    original_data,
+                    pixmap_width,
+                    pixmap_height,
+                    dest_width,
+                    dest_height,
+                )
+            } else {
+                mupdf_simple_resize_rgba(
+                    original_data,
+                    pixmap_width,
+                    pixmap_height,
+                    dest_width,
+                    dest_height,
+                )
+            };
+            match resized {
                 Ok(resized) => {
                     data = resized;
                     adjusted_transform.sx *= pixmap_width as f32 / dest_width as f32;
