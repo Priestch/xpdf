@@ -156,6 +156,11 @@ impl<'a, D: Device> RenderingContext<'a, D> {
     }
     pub(super) fn set_fill_color_space(&mut self, args: &[PDFObject]) -> PDFResult<()> {
         self.fill_color_space = self.resolve_color_space_arg(args)?;
+        #[cfg(feature = "debug-logging")]
+        eprintln!(
+            "DEBUG: cs operator: args={args:?} -> fill_space={:?}",
+            self.fill_color_space
+        );
         if !self
             .fill_color_space
             .as_ref()
@@ -206,11 +211,16 @@ impl<'a, D: Device> RenderingContext<'a, D> {
                 self.pending_fill_shading = None;
                 self.pending_fill_tiling = None;
                 self.current_state_mut().fill_color = color;
+            } else {
+                #[cfg(feature = "debug-logging")]
+                eprintln!("DEBUG: scn fell through (no color), args={args:?}");
             }
             return Ok(());
         }
         self.pending_fill_shading = None;
         self.pending_fill_tiling = None;
+        #[cfg(feature = "debug-logging")]
+        eprintln!("DEBUG: scn no fill space, component-count fallback args={args:?}");
         self.set_color_by_component_count(args, true)
     }
     pub(super) fn set_pattern_stroke(&mut self, args: &[PDFObject]) -> PDFResult<()> {

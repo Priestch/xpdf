@@ -491,7 +491,7 @@ impl PsValue {
 /// values on the stack are returned — conditional programs that leave
 /// residue underneath are handled correctly.
 /// Source: pdf.js `pdf.js/src/core/function.js` `postScriptEval`.
-fn eval_postscript(program: &str, inputs: &[f64], num_out: usize) -> Vec<f64> {
+pub(super) fn eval_postscript(program: &str, inputs: &[f64], num_out: usize) -> Vec<f64> {
     let mut tokens = PsTokenizer::new(program);
     let ops = if program.trim_start().starts_with('{') {
         match tokens.next() {

@@ -648,3 +648,74 @@ fn lab_achromatic_is_gray() {
         b
     );
 }
+
+#[test]
+fn tint_type4_identity_roll_index_program() {
+    // Tint transform from corpus/0041790 (obj 1128): DeviceN
+    // [/Cyan /Magenta /Black] → DeviceCMYK identity via index/roll/cvr —
+    // the program that the old 8-operator evaluator could not run.
+    // Source: 0041790.pdf obj 1128, FunctionType 4.
+    let program = b"{2 index 1.000000 cvr exch sub 4 1 roll 1 index 1.000000 cvr exch sub 4 1 roll 1.000000 4 1 roll 0 index 1.000000 cvr exch sub 4 1 roll 7 -1 roll 1.000000 cvr exch sub 7 1 roll 6 -1 roll 1.000000 cvr exch sub 6 1 roll 5 -1 roll 1.000000 cvr exch sub 5 1 roll 4 -1 roll 1.000000 cvr exch sub 4 1 roll pop pop pop}";
+    let function = PDFObject::Stream {
+        dict: HashMap::from([
+            ("FunctionType".to_string(), PDFObject::Number(4.0)),
+            (
+                "Domain".to_string(),
+                PDFObject::Array(smallvec![
+                    Box::new(PDFObject::Number(0.0)),
+                    Box::new(PDFObject::Number(1.0)),
+                    Box::new(PDFObject::Number(0.0)),
+                    Box::new(PDFObject::Number(1.0)),
+                    Box::new(PDFObject::Number(0.0)),
+                    Box::new(PDFObject::Number(1.0)),
+                ]),
+            ),
+            (
+                "Range".to_string(),
+                PDFObject::Array(smallvec![
+                    Box::new(PDFObject::Number(0.0)),
+                    Box::new(PDFObject::Number(1.0)),
+                    Box::new(PDFObject::Number(0.0)),
+                    Box::new(PDFObject::Number(1.0)),
+                    Box::new(PDFObject::Number(0.0)),
+                    Box::new(PDFObject::Number(1.0)),
+                    Box::new(PDFObject::Number(0.0)),
+                    Box::new(PDFObject::Number(1.0)),
+                ]),
+            ),
+        ]),
+        data: program.to_vec(),
+    };
+    // (c, m, k) → CMYK (c, m, 0, k): identity onto the process colorants.
+    for (tint, expected) in [
+        ([1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]),
+        ([0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 0.0]),
+        ([0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]),
+        ([0.5, 0.25, 0.75], [0.5, 0.25, 0.0, 0.75]),
+    ] {
+        let out = eval_tint_function(&function, &tint, 4)
+            .unwrap_or_else(|| panic!("eval failed for tint {tint:?}"));
+        assert_eq!(out, expected.to_vec(), "tint {tint:?}");
+    }
+}
+
+#[test]
+fn tint_type4_clamps_output_to_range() {
+    // pdf.js constructPostScript clamps each output to its /Range pair
+    // (MathClamp(max, min, v)) — verify the tint path does too.
+    let function = PDFObject::Stream {
+        dict: HashMap::from([
+            ("FunctionType".to_string(), PDFObject::Number(4.0)),
+            (
+                "Range".to_string(),
+                PDFObject::Array(smallvec![
+                    Box::new(PDFObject::Number(0.1)),
+                    Box::new(PDFObject::Number(0.9)),
+                ]),
+            ),
+        ]),
+        data: b"{5.0}".to_vec(),
+    };
+    let out = eval_tint_function(&function, &[0.0], 1).expect("eval failed");
+    assert_eq!(out, vec![0.9]);
+}

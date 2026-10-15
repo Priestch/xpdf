@@ -1626,7 +1626,18 @@ pub(super) fn color_from_color_space(
                 let alternate = resolve_object_clone(arr[2].as_ref().clone(), resolver)?;
                 let tint_fn = resolve_object_clone(arr[3].as_ref().clone(), resolver)?;
                 let alternate_components = components_for_color_space(&alternate, resolver).max(1);
-                let components = eval_tint_function(&tint_fn, &[tint], alternate_components)?;
+                let components = match eval_tint_function(&tint_fn, &[tint], alternate_components) {
+                    Some(c) => c,
+                    None => {
+                        #[cfg(feature = "debug-logging")]
+                        eprintln!("DEBUG: Separation tint eval failed: tint={tint} fn={tint_fn:?}");
+                        return None;
+                    }
+                };
+                #[cfg(feature = "debug-logging")]
+                eprintln!(
+                    "DEBUG: Separation tint={tint} -> components={components:?} (alt comps={alternate_components})"
+                );
                 color_from_components(&alternate, &components, resolver)
             }
             // DeviceN color space (PDF 1.7 §6.2.10).
@@ -1650,8 +1661,26 @@ pub(super) fn color_from_color_space(
                 let alternate = resolve_object_clone(arr[2].as_ref().clone(), resolver)?;
                 let tint_fn = resolve_object_clone(arr[3].as_ref().clone(), resolver)?;
                 let alternate_components = components_for_color_space(&alternate, resolver).max(1);
-                let components = eval_tint_function(&tint_fn, &tint_values, alternate_components)?;
-                color_from_components(&alternate, &components, resolver)
+                let components = match eval_tint_function(
+                    &tint_fn,
+                    &tint_values,
+                    alternate_components,
+                ) {
+                    Some(c) => c,
+                    None => {
+                        #[cfg(feature = "debug-logging")]
+                        eprintln!(
+                            "DEBUG: DeviceN tint eval failed: tints={tint_values:?} fn={tint_fn:?}"
+                        );
+                        return None;
+                    }
+                };
+                let result = color_from_components(&alternate, &components, resolver);
+                #[cfg(feature = "debug-logging")]
+                eprintln!(
+                    "DEBUG: DeviceN tints={tint_values:?} -> components={components:?} -> {result:?}"
+                );
+                result
             }
             Some(PDFObject::Name(name)) if name == "ICCBased" && arr.len() >= 2 => {
                 color_from_icc_based(arr[1].as_ref(), args, resolver)
@@ -1972,6 +2001,7 @@ pub(super) fn eval_tint_function(
     };
     match dict.get("FunctionType") {
         Some(PDFObject::Number(n)) if (*n as i32) == 0 => {
+            // `parse_sampled_function` applies the stream filter itself.
             let PDFObject::Stream { data, .. } = function else {
                 return None;
             };
@@ -1985,7 +2015,30 @@ pub(super) fn eval_tint_function(
             let PDFObject::Stream { data, .. } = function else {
                 return None;
             };
-            eval_type4_function(dict, data, input, output_count)
+            // Filter-decode the calculator program, matching the Type 4 path
+            // of `parse_shading_function`.
+            let program = dict
+                .get("Filter")
+                .and_then(|filter| crate::core::decode::apply_filters(data, filter).ok())
+                .unwrap_or_else(|| data.to_vec());
+            let program = std::str::from_utf8(&program).ok()?;
+            let output = super::shading::eval_postscript(program, input, output_count);
+            if output.len() < output_count {
+                return None;
+            }
+            // Clamp to /Range like pdf.js `constructPostScript`
+            // (MathClamp(range[i*2+1], range[i*2], v)).
+            let range = number_array(dict.get("Range")).unwrap_or_default();
+            Some(
+                output
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, v)| match (range.get(i * 2), range.get(i * 2 + 1)) {
+                        (Some(lo), Some(hi)) => v.clamp((*lo).min(*hi), (*lo).max(*hi)),
+                        _ => v,
+                    })
+                    .collect(),
+            )
         }
         _ => None,
     }
@@ -2011,60 +2064,6 @@ pub(super) fn eval_type2_function(
             .map(|(start, end)| start + scale * (end - start))
             .collect(),
     )
-}
-
-pub(super) fn eval_type4_function(
-    _dict: &HashMap<String, PDFObject>,
-    data: &[u8],
-    input: &[f64],
-    output_count: usize,
-) -> Option<Vec<f64>> {
-    // Minimal PostScript calculator evaluator for tint transforms, following
-    // pdf.js `PostScriptEvaluator` behavior for stack arithmetic operators.
-    let program = std::str::from_utf8(data).ok()?;
-    let mut stack = input.to_vec();
-    for token in program
-        .replace(['{', '}'], " ")
-        .split_whitespace()
-        .filter(|token| !token.is_empty())
-    {
-        if let Ok(value) = token.parse::<f64>() {
-            stack.push(value);
-            continue;
-        }
-        match token {
-            "dup" => stack.push(*stack.last()?),
-            "exch" => {
-                let len = stack.len();
-                if len < 2 {
-                    return None;
-                }
-                stack.swap(len - 1, len - 2);
-            }
-            "pop" => {
-                stack.pop()?;
-            }
-            "add" => binary_stack_op(&mut stack, |a, b| a + b)?,
-            "sub" => binary_stack_op(&mut stack, |a, b| a - b)?,
-            "mul" => binary_stack_op(&mut stack, |a, b| a * b)?,
-            "div" => binary_stack_op(&mut stack, |a, b| a / b)?,
-            _ => return None,
-        }
-    }
-    if stack.len() < output_count {
-        return None;
-    }
-    Some(stack[stack.len() - output_count..].to_vec())
-}
-
-pub(super) fn binary_stack_op(
-    stack: &mut Vec<f64>,
-    op: impl FnOnce(f64, f64) -> f64,
-) -> Option<()> {
-    let b = stack.pop()?;
-    let a = stack.pop()?;
-    stack.push(op(a, b));
-    Some(())
 }
 
 pub(super) fn number_array(object: Option<&PDFObject>) -> Option<Vec<f64>> {
