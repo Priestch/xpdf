@@ -387,6 +387,15 @@ impl<'a, D: Device> RenderingContext<'a, D> {
         // Reset opacity to 1.0 — the mask group is independent of the current ca.
         let saved_opacity = self.current_state().fill_alpha;
         self.device.set_opacity(1.0);
+        // The mask group must render free of the CURRENT soft mask (PDF
+        // §11.6.5.2: the group is its own isolated transparency space).
+        // Without this, a second `gs` with a different /SMask draws the new
+        // mask content through the OLD mask — min(old, new) — so e.g.
+        // bug852992's second gradient ends up tent-shaped where it should
+        // saturate. Clear it for the offscreen pass, then restore the outer
+        // state and install the new mask on it.
+        self.device.save_state();
+        let _ = self.device.set_soft_mask(None);
         if let Some(key) = group_key {
             self.soft_mask_group_stack.push(key);
         }
@@ -430,7 +439,10 @@ impl<'a, D: Device> RenderingContext<'a, D> {
         self.resources = prev_resources;
 
         // Extract mask and set it, with /TR applied to every mask value
-        if let Some((mask_data, mw, mh)) = self.device.end_offscreen_as_mask(luminosity, backdrop) {
+        let mask_result = self.device.end_offscreen_as_mask(luminosity, backdrop);
+        // Back to the outer device state (previous mask, opacity, clip)…
+        self.device.restore_state();
+        if let Some((mask_data, mw, mh)) = mask_result {
             let mask_data = if let Some(tr) = tr_function {
                 mask_data
                     .iter()

@@ -177,3 +177,21 @@ opMap only to the evaluator's lexer. After the fix 1915_4's mesh
 patches match hayro/mutool/poppler/gs positions exactly; the rest of
 the 1915 family arbitrates to hayro's blocky tensor-patch fills being
 its own divergence (1915_18: mutool agrees with pdf-x at 0.02%.)
+
+(Fixed 2026-10-16: **second /SMask rendered through the previous
+mask** — render_and_set_soft_mask did not clear the current soft mask
+before drawing the mask group offscreen, so a `gs` that REPLACES an
+active luminosity mask composites the new mask with min(old, new):
+pdfjs/bug852992's second gradient mask came out tent-shaped where it
+should saturate (17.8% sig; mutool agreed with hayro, pdf-x was the
+outlier). The mask group now renders under save_state +
+set_soft_mask(None) — its own isolated transparency space per PDF
+§11.6.5.2 — and the outer state is restored before installing the new
+mask. 17.8% → 0.00% vs hayro.)
+
+(Classified 2026-10-16: **image_inline_3** (35%) is a three-way filter
+variance — mutool disagrees with BOTH engines by ~36% on the same
+Type3 stencil downsample, no content loss; **image_luma8_icc** (35%)
+splits arbiters 2:2 (mutool with pdf-x, poppler with hayro) on ICC
+gray gamma convention, max_delta 23 — tone-choice difference, not a
+bug.)
