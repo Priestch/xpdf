@@ -6,6 +6,7 @@ impl<'a> SkiaDevice<'a> {
     pub(super) fn begin_path(&mut self) {
         self.path_builder = PathBuilder::new();
         self.path_subpath_open = false;
+        self.path_has_ops = false;
     }
 
     pub(super) fn move_to(&mut self, x: f64, y: f64) {
@@ -17,6 +18,7 @@ impl<'a> SkiaDevice<'a> {
             return;
         }
         self.path_builder.move_to(x as f32, y as f32);
+        self.path_has_ops = true;
         self.path_subpath_open = true;
     }
 
@@ -26,6 +28,7 @@ impl<'a> SkiaDevice<'a> {
         }
         self.ensure_subpath(x, y);
         self.path_builder.line_to(x as f32, y as f32);
+        self.path_has_ops = true;
     }
 
     pub(super) fn curve_to(&mut self, cp1x: f64, cp1y: f64, cp2x: f64, cp2y: f64, x: f64, y: f64) {
@@ -41,6 +44,7 @@ impl<'a> SkiaDevice<'a> {
             x as f32,
             y as f32,
         );
+        self.path_has_ops = true;
     }
 
     /// Dangling line/curve segments (no open subpath — e.g. a Type1
@@ -73,6 +77,7 @@ impl<'a> SkiaDevice<'a> {
         {
             if let Some(rect) = Rect::from_xywh(xf, yf, wf, hf) {
                 self.path_builder.push_rect(rect);
+                self.path_has_ops = true;
                 return;
             }
         }
@@ -101,6 +106,7 @@ impl<'a> SkiaDevice<'a> {
         // Take ownership of the path_builder and create a new one
         // (an empty or lone-move path paints nothing — not an error).
         self.path_subpath_open = false;
+        self.path_has_ops = false;
         let path = match std::mem::replace(&mut self.path_builder, PathBuilder::new()).finish() {
             Some(path) => path,
             None => return Ok(()),
@@ -219,9 +225,23 @@ impl<'a> SkiaDevice<'a> {
         // Take ownership of the path_builder and create a new one
         // (an empty path clips nothing — not an error).
         self.path_subpath_open = false;
+        let had_ops = std::mem::take(&mut self.path_has_ops);
         let path = match std::mem::replace(&mut self.path_builder, PathBuilder::new()).finish() {
             Some(path) => path,
-            None => return Ok(()),
+            None => {
+                // Path operations were issued but tiny-skia cannot finish
+                // the path (lone move-to, NaN points): every subpath is
+                // empty, so the fill region — and thus the clip — is EMPTY,
+                // hiding everything until the matching Q. Canvas `clip()`
+                // semantics; pdf.js bug 1791583's `m W n` wash suppression
+                // depends on it. With no path ops at all the clip is simply
+                // unchanged (PDF §8.5.4).
+                if had_ops {
+                    self.current_state_mut().clip_mask =
+                        Mask::new(self.pixmap.width(), self.pixmap.height());
+                }
+                return Ok(());
+            }
         };
 
         // Create the clip mask immediately using the current CTM
@@ -248,9 +268,18 @@ impl<'a> SkiaDevice<'a> {
 
     pub(super) fn clip_stroke_path(&mut self, stroke_props: &StrokeProps) -> PDFResult<()> {
         self.path_subpath_open = false;
+        let had_ops = std::mem::take(&mut self.path_has_ops);
         let path = match std::mem::replace(&mut self.path_builder, PathBuilder::new()).finish() {
             Some(path) => path,
-            None => return Ok(()),
+            None => {
+                // Degenerate but non-empty path: empty clip region (see
+                // clip_path).
+                if had_ops {
+                    self.current_state_mut().clip_mask =
+                        Mask::new(self.pixmap.width(), self.pixmap.height());
+                }
+                return Ok(());
+            }
         };
 
         let transform = self.current_state().transform;

@@ -1942,6 +1942,10 @@ pub struct SkiaDevice<'a> {
     /// segments, so `line_to`/`curve_to` implicitly open a subpath when none
     /// is open (canvas-style tolerance for malformed glyph outlines).
     path_subpath_open: bool,
+    /// Whether any path construction op reached the builder since it was
+    /// last consumed. Distinguishes "no clip path issued" (clip unchanged)
+    /// from a degenerate path (lone move-to → empty clip region).
+    path_has_ops: bool,
     pending_text_clip: Option<PathBuilder>,
     /// Font cache — borrowed from PDFDocument's font_cache so parsed fonts
     /// persist across renders. Keyed by resource name (e.g. "F1").
@@ -2092,6 +2096,7 @@ impl<'a> SkiaDevice<'a> {
             state_stack: vec![SkiaGraphicsState::default()],
             path_builder: PathBuilder::new(),
             path_subpath_open: false,
+            path_has_ops: false,
             pending_text_clip: None,
             font_cache,
             draw_count: 0,

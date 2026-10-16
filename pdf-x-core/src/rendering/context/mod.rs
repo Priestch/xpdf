@@ -4113,8 +4113,6 @@ impl<'a, D: Device> RenderingContext<'a, D> {
         {
             if self.operation_count < 20 {
                 #[cfg(feature = "debug-logging")]
-                #[cfg(feature = "debug-logging")]
-                #[cfg(feature = "debug-logging")]
                 eprintln!(
                     "DEBUG: Operation #{}: {:?} with {} args",
                     self.operation_count,

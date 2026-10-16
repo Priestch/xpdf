@@ -149,3 +149,13 @@ constructor-identical parameter validation; CalGray uses the
 295.8·L^(1/3) − 40.8 formula. 81% → ~2% vs hayro, and mutool
 arbitration puts pdf-x on the correct side of the remaining delta —
 hayro's own CalRGB math is the outlier there.)
+
+(Fixed 2026-10-16: **degenerate clip paths kept the old clip** —
+pdfjs/bug1791583 (RATP transit map) washed the whole page in gradient
+end-colors (99.97% sig) because its full-page axial `sh` washes are
+suppressed by a preceding `m W n` (clip to a lone move-to). Per canvas
+`clip()` semantics — and pdf.js bug 1791583's own fix — a non-empty
+path whose subpaths are all degenerate clips to an EMPTY region, not
+"unchanged". pdf-x's clip_path treated tiny-skia's finish()==None as a
+no-op; it now installs an all-zero clip mask when path ops were issued,
+leaving the clip untouched only when no path ops occurred at all.)
