@@ -159,3 +159,21 @@ path whose subpaths are all degenerate clips to an EMPTY region, not
 "unchanged". pdf-x's clip_path treated tiny-skia's finish()==None as a
 no-op; it now installs an all-zero clip mask when path ops were issued,
 leaving the clip untouched only when no path ops occurred at all.)
+
+(Fixed 2026-10-16: **glued content-stream operators** — PDFBox writes
+/Contents arrays whose concatenated streams glue the trailing/leading
+q/Q operators together (`…ET Q qq /Logo Do Qq 30 0 0 30…`, corpus
+pdfbox/1915_4): `qq`/`Qq` lexed as one unknown operator and were
+skipped, losing entire graphics-state blocks — 1915_4's Type 6 mesh
+patch vanished and the Type 7 patch landed at 30× the intended scale.
+Ported pdf.js's glued-command splitting (`Lexer.getObj` +
+`EvaluatorPreprocessor.opMap`): while building a command token, stop
+when the accumulated string is a known command and the next character
+would not extend it to another known command or reserved prefix
+(`BD` of `BDC`, `fa` of `false`, …). Applied only in content-stream
+mode (`Lexer::new_for_content_stream`) — object-file keywords like
+`stream`/`startxref` must stay whole, matching pdf.js passing the
+opMap only to the evaluator's lexer. After the fix 1915_4's mesh
+patches match hayro/mutool/poppler/gs positions exactly; the rest of
+the 1915 family arbitrates to hayro's blocky tensor-patch fills being
+its own divergence (1915_18: mutool agrees with pdf-x at 0.02%.)

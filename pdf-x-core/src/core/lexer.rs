@@ -111,6 +111,12 @@ pub struct Lexer {
 
     /// Pending inline image data to return immediately after the `ID` command.
     pending_inline_image_data: Option<Vec<u8>>,
+
+    /// Content-stream mode: split glued command tokens (`qq`, `Qq`, `q1`)
+    /// per pdf.js's `knownCommands` handling. Off for object-file lexing,
+    /// where keywords like `stream`/`startxref` must stay whole — pdf.js
+    /// passes the opMap only to the content-stream evaluator's Lexer.
+    split_glued_commands: bool,
 }
 
 impl Lexer {
@@ -124,7 +130,19 @@ impl Lexer {
             str_buf: Vec::new(),
             cmd_buf: String::new(),
             pending_inline_image_data: None,
+            split_glued_commands: false,
         })
+    }
+
+    /// Creates a Lexer in content-stream mode (glued-command splitting).
+    ///
+    /// Source: pdf.js `new Lexer(stream, EvaluatorPreprocessor.opMap)`
+    /// (`pdf.js/src/core/evaluator.js`) — only the content-stream
+    /// evaluator's lexer gets the operator map.
+    pub fn new_for_content_stream(stream: Box<dyn BaseStream>) -> PDFResult<Self> {
+        let mut lexer = Self::new(stream)?;
+        lexer.split_glued_commands = true;
+        Ok(lexer)
     }
 
     /// Reads the next character from the stream.
@@ -666,7 +684,18 @@ impl Lexer {
         self.cmd_buf.clear();
         let mut ch = self.current_char;
 
-        // Read characters until we hit a special character
+        // Read characters until we hit a special character.
+        //
+        // Glued-command splitting, ported from pdf.js
+        // `Lexer.getObj` (`pdf.js/src/core/parser.js`): when the
+        // characters read so far already form a known command and the
+        // next character would not extend it into another known command
+        // or prefix, the token ends there — `qq` lexes as `q`,`q`,
+        // `Qq` as `Q`,`q`. Stream arrays produced by PDFBox concatenate
+        // their parts without separators, gluing the trailing/leading
+        // q/Q operators (corpus pdfbox/1915_4); dropping the glued token
+        // as "unknown" lost whole graphics-state blocks.
+        let mut known_command_found = false;
         while ch >= 0 && !Self::is_special(ch) {
             if self.cmd_buf.len() >= 128 {
                 return Err(PDFError::Generic(format!(
@@ -675,7 +704,26 @@ impl Lexer {
                 )));
             }
 
-            self.cmd_buf.push(ch as u8 as char);
+            if !self.split_glued_commands {
+                self.cmd_buf.push(ch as u8 as char);
+                ch = self.next_char()?;
+                continue;
+            }
+
+            if known_command_found {
+                // Would one more character still be a known command (or a
+                // reserved prefix like `BD` of `BDC`)? If not, stop here;
+                // `current_char` remains the lookahead for the next token.
+                self.cmd_buf.push(ch as u8 as char);
+                let extends = is_known_command_or_prefix(&self.cmd_buf);
+                if !extends {
+                    self.cmd_buf.pop();
+                    break;
+                }
+            } else {
+                self.cmd_buf.push(ch as u8 as char);
+                known_command_found = is_known_command_or_prefix(&self.cmd_buf);
+            }
 
             ch = self.next_char()?;
         }
@@ -839,6 +887,50 @@ impl Lexer {
     pub fn stream_end_pos(&self) -> usize {
         self.stream.end_pos()
     }
+}
+
+/// Content-stream command names (mirrors `OpCode::from_command`) plus the
+/// lexer literals `true`/`false`/`null`, for glued-command splitting.
+///
+/// Source: pdf.js `EvaluatorPreprocessor.opMap`
+/// (`pdf.js/src/core/evaluator.js`) — the map also carries reserved
+/// *prefixes* of longer commands (`BD` of `BDC`, `BM` of `BMC`, `fa` of
+/// `false`, `nu` of `null`) so that `get_command` keeps accumulating
+/// through them instead of splitting early.
+const KNOWN_COMMANDS: &[&str] = &[
+    "'", "B", "B*", "BDC", "BI", "BMC", "BT", "BX", "CS", "DP", "Do", "EI", "EMC", "ET", "EX", "F",
+    "G", "J", "K", "M", "MP", "Q", "RG", "S", "SC", "SCN", "T*", "TD", "TJ", "TL", "Tc", "Td",
+    "Tf", "Tj", "Tm", "Tr", "Ts", "Tw", "Tz", "W", "W*", "b", "b*", "c", "cm", "cs", "d", "d0",
+    "d1", "f*", "g", "gs", "h", "i", "j", "k", "l", "m", "n", "q", "re", "rg", "ri", "s", "sc",
+    "scn", "sh", "v", "w", "y", "true", "false", "null",
+];
+
+/// Every string that is a known command or a proper prefix of one —
+/// the lookup table for [`is_known_command_or_prefix`].
+static COMMAND_PREFIXES: std::sync::LazyLock<std::collections::HashSet<&'static str>> =
+    std::sync::LazyLock::new(|| {
+        let mut set: std::collections::HashSet<&'static str> =
+            KNOWN_COMMANDS.iter().copied().collect();
+        for cmd in KNOWN_COMMANDS {
+            let bytes = cmd.as_bytes();
+            for len in 1..bytes.len() {
+                // SAFETY-free slice: prefixes of ASCII strs are valid strs.
+                if let Ok(prefix) = std::str::from_utf8(&bytes[..len]) {
+                    set.insert(prefix);
+                }
+            }
+        }
+        set
+    });
+
+/// Whether `s` is a known content-stream command or a prefix of one
+/// (pdf.js `knownCommands` lookup in `Lexer.getObj`).
+fn is_known_command_or_prefix(s: &str) -> bool {
+    // Prefixes longer than every known command cannot match.
+    if s.len() > 5 {
+        return false;
+    }
+    COMMAND_PREFIXES.contains(s)
 }
 
 #[cfg(test)]
@@ -1357,5 +1449,135 @@ mod tests {
             b"abcEI still image data".to_vec()
         );
         assert_eq!(lexer.get_object().unwrap(), Token::Command("Q".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod glue_tests {
+    use super::*;
+    use crate::core::base_stream::BaseStream;
+    use crate::core::stream::Stream;
+
+    fn lex_all(data: &[u8]) -> Vec<Token> {
+        let stream = Box::new(Stream::from_bytes(data.to_vec())) as Box<dyn BaseStream>;
+        let mut lexer = Lexer::new_for_content_stream(stream).unwrap();
+        let mut out = Vec::new();
+        loop {
+            let t = lexer.get_object().unwrap();
+            if matches!(t, Token::EOF) {
+                break;
+            }
+            out.push(t);
+        }
+        out
+    }
+
+    #[test]
+    fn glued_q_q_splits() {
+        // PDFBox stream arrays concatenate without separators (pdfbox/1915).
+        let toks = lex_all(b"Qq 30 0 0 30 -20 58 cm qQq re f");
+        let cmds: Vec<&str> = toks
+            .iter()
+            .filter_map(|t| match t {
+                Token::Command(c) => Some(c.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cmds, vec!["Q", "q", "cm", "q", "Q", "q", "re", "f"]);
+    }
+
+    #[test]
+    fn longer_commands_not_split_early() {
+        let toks = lex_all(b"BDC BMC scn SC d0 d1 f* W* B* ET BT");
+        let cmds: Vec<&str> = toks
+            .iter()
+            .filter_map(|t| match t {
+                Token::Command(c) => Some(c.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            cmds,
+            vec![
+                "BDC", "BMC", "scn", "SC", "d0", "d1", "f*", "W*", "B*", "ET", "BT"
+            ]
+        );
+    }
+
+    #[test]
+    fn glued_number_before_operator() {
+        let toks = lex_all(b"20cm 1w");
+        let repr: Vec<String> = toks.iter().map(|t| format!("{t:?}")).collect();
+        assert_eq!(
+            repr,
+            vec![
+                "Number(20.0)",
+                "Command(\"cm\")",
+                "Number(1.0)",
+                "Command(\"w\")"
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod glue_tests2 {
+    use super::*;
+    use crate::core::base_stream::BaseStream;
+    use crate::core::stream::Stream;
+
+    #[test]
+    fn plain_content_stream_tokens() {
+        let stream =
+            Box::new(Stream::from_bytes(b"10 10 50 50 re f".to_vec())) as Box<dyn BaseStream>;
+        let mut lexer = Lexer::new_for_content_stream(stream).unwrap();
+        let mut out = Vec::new();
+        loop {
+            let t = lexer.get_object().unwrap();
+            if matches!(t, Token::EOF) {
+                break;
+            }
+            out.push(format!("{t:?}"));
+        }
+        assert_eq!(
+            out,
+            vec![
+                "Number(10.0)",
+                "Number(10.0)",
+                "Number(50.0)",
+                "Number(50.0)",
+                "Command(\"re\")",
+                "Command(\"f\")"
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod object_mode_tests {
+    use super::*;
+    use crate::core::base_stream::BaseStream;
+    use crate::core::stream::Stream;
+
+    /// Object-file keywords must stay whole in the default (non-content)
+    /// mode: `s` is a content operator, but `stream`/`startxref` are
+    /// file-level keywords — pdf.js passes the opMap only to the
+    /// content-stream evaluator's lexer.
+    #[test]
+    fn object_keywords_not_split() {
+        let data = b"stream\nstartxref\n9\n%%EOF".to_vec();
+        let stream = Box::new(Stream::from_bytes(data)) as Box<dyn BaseStream>;
+        let mut lexer = Lexer::new(stream).unwrap();
+        let mut cmds = Vec::new();
+        loop {
+            let t = lexer.get_object().unwrap();
+            if matches!(t, Token::EOF) {
+                break;
+            }
+            if let Token::Command(c) = t {
+                cmds.push(c);
+            }
+        }
+        assert_eq!(cmds, vec!["stream", "startxref"]);
     }
 }

@@ -505,7 +505,7 @@ impl Page {
         if !concatenated.is_empty() {
             // Create a stream from the (decoded) content data
             let stream = Box::new(Stream::from_bytes(concatenated)) as Box<dyn super::BaseStream>;
-            let lexer = Lexer::new(stream)?;
+            let lexer = Lexer::new_for_content_stream(stream)?;
             let parser = super::Parser::new(lexer)?;
             let mut evaluator = ContentStreamEvaluator::new(parser);
 
@@ -623,7 +623,7 @@ impl Page {
         };
 
         let stream = Box::new(Stream::from_bytes(decoded_data)) as Box<dyn super::BaseStream>;
-        let lexer = Lexer::new(stream)?;
+        let lexer = Lexer::new_for_content_stream(stream)?;
         let parser = super::Parser::new(lexer)?;
         let mut evaluator = ContentStreamEvaluator::new(parser);
 
@@ -1114,7 +1114,7 @@ impl Page {
             );
 
             let stream = Box::new(Stream::from_bytes(concatenated)) as Box<dyn super::BaseStream>;
-            let lexer = Lexer::new(stream)?;
+            let lexer = Lexer::new_for_content_stream(stream)?;
             let parser = Parser::new(lexer)?;
             let mut evaluator = super::content_stream::ContentStreamEvaluator::new(parser);
 

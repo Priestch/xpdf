@@ -137,7 +137,7 @@ pub fn interpret_with_scale<D: Device>(
 
     // Parse the decoded content stream into operations.
     let stream = Box::new(Stream::from_bytes(page.contents().to_vec())) as Box<dyn BaseStream>;
-    let lexer = Lexer::new(stream)?;
+    let lexer = Lexer::new_for_content_stream(stream)?;
     let parser = Parser::new(lexer)?;
     let mut evaluator = ContentStreamEvaluator::new(parser);
 

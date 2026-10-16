@@ -96,7 +96,8 @@ impl EditableContentStream {
             let offset = bytes.len();
             bytes.extend_from_slice(decoded);
 
-            let mut lexer = Lexer::new(Box::new(Stream::from_bytes(decoded.clone())) as _)?;
+            let mut lexer =
+                Lexer::new_for_content_stream(Box::new(Stream::from_bytes(decoded.clone())) as _)?;
 
             let mut tokens: Vec<TokenRecord> = Vec::new();
             loop {
