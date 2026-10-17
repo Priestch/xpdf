@@ -854,3 +854,16 @@ fn calgray_fill_matches_pdfjs_conversion() {
     ]);
     assert!(color_from_color_space(&bad, &[PDFObject::Number(1.0)], &mut None).is_none());
 }
+
+#[test]
+fn remap_to_cids_prefers_two_byte_reading() {
+    // pdfjs/bug920426: a Type0 /Encoding CMap stream maps 2-byte codes to
+    // CID strings. The high 0x00 bytes of the text also "hit" as 1-byte
+    // code 0, so raw-count scoring picked the 1-byte reading and doubled
+    // the output; ratio scoring with a 2-byte tie-break is correct.
+    let cmap_src = b"begincmap\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+        2 beginbfchar\n<0000> <0000>\n<0043> <0026>\nendbfchar\nendcmap";
+    let cmap = CMap::parse(cmap_src).expect("parse");
+    let out = remap_text_bytes_to_cids(&[0x00, 0x43], &cmap).expect("remap");
+    assert_eq!(out, vec![0x00, 0x26], "code 0x0043 -> CID 0x26 (GID 38)");
+}

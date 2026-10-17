@@ -199,6 +199,19 @@ Flate RGB). `prev_row` is now updated only after the row completes.
 InlineAbbreviations 1.07% → 0.38% (now pixel-exact on the affected
 inline image), pdfjs/bug1826783.)
 
+(Fixed 2026-10-17: **Type0 `/Encoding` CMap streams were ignored** —
+pdfjs/bug920426's font embeds a custom CMap (code → CID string, Adobe
+Identity ordering) whose text codes must map to raw CIDs (GID = CID
+under the CIDFontType2 default identity /CIDToGIDMap). pdf-x fed the
+raw 2-byte codes to the device as Unicode lookups, producing wrong
+glyphs (16.4% sig; mutool agreed with hayro). Ported the pdf.js bug
+920426 fix: parse the Encoding stream, remap text bytes to 2-byte BE
+CID codes (`remap_text_bytes_to_cids`), enable raw-CID drawing, and
+install the CID-keyed /W widths. Code-width scoring compares hit
+RATIOS with a 2-byte tie-break — raw counts let the high 0x00 bytes
+"hit" as 1-byte code 0 and out-score the correct reading. 16.4% →
+3.0% vs hayro; the residue is glyph-AA tolerance.)
+
 (Classified 2026-10-16: **image_inline_3** (35%) is a three-way filter
 variance — mutool disagrees with BOTH engines by ~36% on the same
 Type3 stencil downsample, no content loss; **image_luma8_icc** (35%)

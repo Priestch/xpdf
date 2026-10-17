@@ -625,6 +625,17 @@ impl<'a, D: Device> RenderingContext<'a, D> {
         font_name: &str,
         bytes: &'b [u8],
     ) -> Cow<'b, [u8]> {
+        // Type0 /Encoding CMap stream: codes are CIDs. Remap to 2-byte BE
+        // CID codes drawn through the raw-CID path (GID = CID for
+        // CIDFontType2 with the default identity /CIDToGIDMap).
+        // Source: pdf.js bug 920426 — CMap-data with only strings.
+        if let Some(cmap) = self.font_cid_encoding.get(font_name) {
+            return match remap_text_bytes_to_cids(bytes, cmap) {
+                Some(mapped) => Cow::Owned(mapped),
+                None => Cow::Borrowed(bytes),
+            };
+        }
+
         if !self
             .font_requires_cmap_remap
             .get(font_name)

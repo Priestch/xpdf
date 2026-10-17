@@ -224,6 +224,55 @@ impl<'a, D: Device> RenderingContext<'a, D> {
     ///
     /// This looks up the font in the Resources/Font dictionary, extracts the font data,
     /// and loads it into the rendering device.
+    /// Parse a Type0 `/Encoding` CMap stream into code→CID mappings and
+    /// enable raw-CID drawing for the font.
+    ///
+    /// Source: pdf.js bug 920426 fix — embedded composite TrueType fonts with
+    /// custom CMap encodings whose bfchar entries are CID strings; the CID is
+    /// the glyph id under the default identity /CIDToGIDMap.
+    fn load_type0_encoding_cmap(
+        &mut self,
+        font_name: &str,
+        font_dict_info: &crate::core::font::FontDict,
+        encoding: Option<&crate::core::parser::PDFObject>,
+        resolver: &mut dyn PageResolver,
+    ) {
+        // Only CMap *streams* carry code→CID data; predefined names
+        // (/Identity-H etc.) are handled by font_uses_identity_cid_to_gid,
+        // and simple-font /Encoding values are dictionaries, never streams —
+        // so matching a Stream here is already the CMap case.
+        let Some(PDFObject::Stream { dict, data }) = encoding else {
+            return;
+        };
+
+        let decoded = if let Some(filters) = dict.get("Filter") {
+            crate::core::decode::apply_filters(data, filters).unwrap_or_else(|_| data.clone())
+        } else {
+            data.clone()
+        };
+        let Ok(cmap) = CMap::parse(&decoded) else {
+            return;
+        };
+        if cmap.is_empty() {
+            return;
+        }
+
+        self.font_cid_encoding.insert(font_name.to_string(), cmap);
+        let _ = self.device.set_font_raw_cid_codes(font_name, true);
+
+        // /W widths are CID-keyed (PDF §9.7.4.3) — install them for the
+        // raw-CID width path when the Type0 dict itself has none.
+        if font_dict_info.widths.is_none() {
+            if let Some((first_cid, widths, default_width)) =
+                self.extract_descendant_cid_widths(font_dict_info, resolver)
+            {
+                let _ = self
+                    .device
+                    .set_font_widths(font_name, first_cid, &widths, default_width);
+            }
+        }
+    }
+
     pub(super) fn load_font_from_resources(
         &mut self,
         font_name: &str,
@@ -381,6 +430,20 @@ impl<'a, D: Device> RenderingContext<'a, D> {
 
                     if font_uses_identity_cid_to_gid(&font_obj, &font_dict_info, resolver) {
                         let _ = self.device.set_font_raw_cid_codes(font_name, true);
+                    }
+
+                    // Type0 with a CMap-stream /Encoding: the shown codes map
+                    // to CIDs via that stream (pdf.js bug 920426 — CMap-data
+                    // with only strings). Parse it and remap text codes to
+                    // raw CID codes (GID = CID for the CIDFontType2 identity
+                    // /CIDToGIDMap default).
+                    if font_dict_info.font_type == crate::core::font::FontType::Type0 {
+                        self.load_type0_encoding_cmap(
+                            font_name,
+                            &font_dict_info,
+                            encoding_ref.map(|v| &**v),
+                            resolver,
+                        );
                     }
 
                     if self.device.font_wants_raw_cid_codes(font_name) {

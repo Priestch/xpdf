@@ -119,6 +119,11 @@ pub struct RenderingContext<'a, D: Device> {
     /// Optional /ToUnicode CMaps keyed by active PDF font resource name.
     font_to_unicode: HashMap<String, CMap>,
 
+    /// Type0 `/Encoding` CMap streams keyed by font resource name — codes map
+    /// to raw CIDs (pdf.js bug 920426: CMap-data with only strings). Text
+    /// bytes are remapped to 2-byte CID codes before reaching the device.
+    font_cid_encoding: HashMap<String, CMap>,
+
     /// Whether a font should be remapped through `/ToUnicode` before drawing.
     ///
     /// We only do this for composite/CID-style fonts where raw shown bytes are
@@ -3662,6 +3667,65 @@ pub(super) fn post_concat_matrix(left: [f64; 6], right: [f64; 6]) -> [f64; 6] {
     ]
 }
 
+/// Remap text bytes through a Type0 `/Encoding` CMap stream into 2-byte BE
+/// CID codes (pdf.js bug 920426: the CMap-data contains only strings, each
+/// destination being the CID itself).
+///
+/// Mirrors `remap_text_bytes_with_cmap`'s code-width scoring (1-byte vs
+/// 2-byte source codes by hit count) but emits raw CIDs, keeping values
+/// above 0xFF intact — they index glyphs, not Unicode.
+pub(super) fn remap_text_bytes_to_cids(bytes: &[u8], cmap: &CMap) -> Option<Vec<u8>> {
+    if bytes.is_empty() {
+        return None;
+    }
+
+    let one_byte_codes: Vec<u16> = bytes.iter().map(|&b| b as u16).collect();
+    let one_byte_hits = one_byte_codes
+        .iter()
+        .filter(|&&code| cmap.to_unicode(code).is_some())
+        .count();
+
+    let mut best_codes = one_byte_codes;
+    let mut best_ratio = one_byte_hits as f64 / bytes.len() as f64;
+
+    if bytes.len() % 2 == 0 {
+        let two_byte_codes: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
+            .collect();
+        let two_byte_hits = two_byte_codes
+            .iter()
+            .filter(|&&code| cmap.to_unicode(code).is_some())
+            .count();
+        let two_byte_ratio = two_byte_hits as f64 / two_byte_codes.len() as f64;
+
+        // Compare hit RATIOS, not raw counts: 2-byte text whose high bytes
+        // are 0x00 makes every single byte "hit" (code 0), letting the
+        // 1-byte reading out-score the correct one (bug920426). Ties go to
+        // the 2-byte reading — the codespacerange <0000> <FFFF> case.
+        if two_byte_ratio >= best_ratio {
+            best_codes = two_byte_codes;
+            best_ratio = two_byte_ratio;
+        }
+    }
+
+    if best_codes
+        .iter()
+        .all(|&code| cmap.to_unicode(code).is_none())
+    {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(best_codes.len() * 2);
+    for &code in &best_codes {
+        // CMap::parse stores destinations as chars; the numeric value IS the
+        // CID (parse_hex_unicode preserves it for <xxxx> destinations).
+        let cid = cmap.to_unicode(code).map(|ch| ch as u16).unwrap_or(code);
+        out.extend_from_slice(&cid.to_be_bytes());
+    }
+    Some(out)
+}
+
 pub(super) fn remap_text_bytes_with_cmap(bytes: &[u8], cmap: &CMap) -> Option<Vec<u8>> {
     if bytes.is_empty() {
         return None;
@@ -4000,6 +4064,7 @@ impl<'a, D: Device> RenderingContext<'a, D> {
             resources: None,
             operation_count: 0,
             font_to_unicode: HashMap::new(),
+            font_cid_encoding: HashMap::new(),
             font_requires_cmap_remap: HashMap::new(),
             type3_fonts: HashMap::new(),
             type3_shape_color: None,
