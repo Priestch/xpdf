@@ -240,4 +240,16 @@ Type3-glyph strokes) — mutool disagrees with both engines by similar
 amounts on downsampling/rasterization choices; **bug1743245** (12.3%)
 — thin-line (lineWidth < 1 after transform) policy: every engine
 rescales hairlines differently (pdf.js getScaleForStroking, hayro,
-mutool, pdf-x min_device_width), mutool splits ~20% from both.)
+mutool, pdf-x min_device_width), mutool splits ~20% from both.
+
+Classified 2026-10-17 (second batch): **font_type3_widths_with_matrix**
+(27%) — Type3 glyph-AA/placement variance, mutool ~30% from both;
+**High-Pressure-Measurement-WP-001287** (23%) — hayro paints a gray
+191 page wash that mutool AND poppler render white (3:1 against
+hayro), the ~29% pdf-x-vs-arbiters residue lives in its 96 tiling
+patterns + shadings; **pdfjs/bug1186827** (17.3%) is a REAL pdf-x gap
+with a known upstream fix to port — an OpenType/CFF (OTTO) font
+embedded via /FontFile2 under Type0 /Identity-H: pdf.js bug 1186827
+"adjust the heuristics used to detect OpenType font file with CFF
+data" (commit 0a024b505); pdf-x loads it through the TrueType path and
+draws wrong glyphs (mutool agrees with hayro at 2.8%).)
