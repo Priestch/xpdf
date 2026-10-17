@@ -189,6 +189,16 @@ set_soft_mask(None) — its own isolated transparency space per PDF
 §11.6.5.2 — and the outer state is restored before installing the new
 mask. 17.8% → 0.00% vs hayro.)
 
+(Fixed 2026-10-17: **PNG Paeth predictor read a clobbered up-left** —
+the Paeth branch wrote decoded pixels into `prev_row` in place, so the
+first pixel of each row read an up-left value already overwritten with
+the CURRENT row's decoded data, desyncing every all-Paeth image into
+black mush (pdfbox/1927, 16.4% sig; its images are PNG-predictor
+Flate RGB). `prev_row` is now updated only after the row completes.
+16.4% → 5.8% vs hayro; collateral improvements: custom/
+InlineAbbreviations 1.07% → 0.38% (now pixel-exact on the affected
+inline image), pdfjs/bug1826783.)
+
 (Classified 2026-10-16: **image_inline_3** (35%) is a three-way filter
 variance — mutool disagrees with BOTH engines by ~36% on the same
 Type3 stencil downsample, no content loss; **image_luma8_icc** (35%)

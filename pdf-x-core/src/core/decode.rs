@@ -192,17 +192,24 @@ pub fn decode_png_predictor(
                 }
             }
             4 => {
-                // Paeth - uses Paeth predictor algorithm
-                for i in 0..pix_bytes.min(available) {
+                // Paeth — PNG spec: left/up/up_left come from the PREVIOUS
+                // row and the CURRENT row's decoded output. `prev_row` must
+                // stay untouched until the row is done: writing it in place
+                // (as this loop once did) makes the first pixel of the row
+                // read a clobbered up_left and desyncs the whole image
+                // (pdfbox/1927's all-Paeth images rendered black).
+                for i in 0..available {
+                    let left = if i >= pix_bytes {
+                        output[row_out_start + i - pix_bytes]
+                    } else {
+                        0
+                    };
                     let up = prev_row[i];
-                    let val = up.wrapping_add(raw_bytes[i]);
-                    output.push(val);
-                    prev_row[i] = val;
-                }
-                for i in pix_bytes..available {
-                    let left = output[row_out_start + i - pix_bytes];
-                    let up = prev_row[i];
-                    let up_left = prev_row[i - pix_bytes];
+                    let up_left = if i >= pix_bytes {
+                        prev_row[i - pix_bytes]
+                    } else {
+                        0
+                    };
 
                     // Paeth algorithm
                     let p = (left as i32) + (up as i32) - (up_left as i32);
@@ -218,10 +225,10 @@ pub fn decode_png_predictor(
                         up_left
                     };
 
-                    let val = paeth.wrapping_add(raw_bytes[i]);
-                    output.push(val);
-                    prev_row[i] = val;
+                    output.push(paeth.wrapping_add(raw_bytes[i]));
                 }
+                prev_row[..available]
+                    .copy_from_slice(&output[row_out_start..row_out_start + available]);
             }
             _ => {
                 // PDF.js/hayro/MuPDF tolerate invalid PNG predictor bytes by
@@ -883,5 +890,35 @@ mod tests {
         let encoded: &[u8] = &[b'!', b'>', b'"', b'#', b'$', b'~', b'>'];
         let decoded = decode_ascii85(encoded).expect("decode group containing gt digit");
         assert_eq!(decoded, expected);
+    }
+}
+
+#[cfg(test)]
+mod paeth_tests {
+    use super::*;
+
+    /// 3-byte pixels, two rows, Paeth predictor. Regression test for the
+    /// in-place `prev_row` clobber: the first pixel of the second row reads
+    /// up_left from prev_row[0], which must still hold ROW ONE's value, not
+    /// the current row's already-decoded pixel (pdfbox/1927).
+    #[test]
+    fn paeth_up_left_comes_from_previous_row() {
+        // Row 1 (prev all zero): deltas [1,0,0, 5,0,0] decode to [1,0,0, 6,0,0]
+        //   (first pixel: left=0, up=0, ul=0 → paeth=0; rest: left-paeth).
+        // Row 2: deltas [1,0,0, 250,0,0]:
+        //   pixel 0: left=0, up=1,  ul=0   → p=1, pa=1(pb=0? pb=|1-1|=0) → up=1   → 1+1=2
+        //   pixel 3: left=2, up=6,  ul=1   → p=7, pa=5, pb=1, pc=6 → up=6  → 6+250=0 (wraps)
+        // The old clobbered code read ul=prev_row[0] AFTER writing it to 2,
+        // giving p=2+6-2=6, pa=4, pb=0, pc=4 → up=6 — same here; but for
+        // pixel 0 it read up from a clobbered prev_row[0]=2 → 1+2=3 ≠ 2.
+        let data = [1u8, 0, 0, 5, 0, 0, 1, 0, 0, 250, 0, 0];
+        let rows = [[4u8], [4u8]];
+        let mut stream = Vec::new();
+        for (row, tag) in data.chunks(6).zip(rows.iter()) {
+            stream.push(tag[0]);
+            stream.extend_from_slice(row);
+        }
+        let out = decode_png_predictor(&stream, 3, 8, 2).expect("decode");
+        assert_eq!(out, vec![1, 0, 0, 6, 0, 0, 2, 0, 0, 0, 0, 0]);
     }
 }
