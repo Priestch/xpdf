@@ -2863,12 +2863,11 @@ pub(super) fn parse_calgray_params(cs_arr: &[Box<PDFObject>]) -> Option<([f64; 3
     if white_point[0] < 0.0 || white_point[2] < 0.0 || white_point[1] != 1.0 {
         return None;
     }
+    // CalGray's /Gamma is a single number (unlike CalRGB's [γ γ γ] array).
     let mut gamma = 1.0;
-    if let Some(g) = d.get("Gamma") {
-        if let Some(value) = number_at(g, 0) {
-            if value >= 1.0 {
-                gamma = value;
-            }
+    if let Some(PDFObject::Number(value)) = d.get("Gamma") {
+        if *value >= 1.0 {
+            gamma = *value;
         }
     }
     Some((white_point, gamma))

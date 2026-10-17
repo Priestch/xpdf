@@ -148,7 +148,10 @@ through the shared pdf.js CalRGBCS port in `rendering/shading.rs` with
 constructor-identical parameter validation; CalGray uses the
 295.8·L^(1/3) − 40.8 formula. 81% → ~2% vs hayro, and mutool
 arbitration puts pdf-x on the correct side of the remaining delta —
-hayro's own CalRGB math is the outlier there.)
+hayro's own CalRGB math is the outlier there. Follow-up 2026-10-17:
+calgray p1 (γ=5 page, 77% sig) still fell back to γ=1 because
+CalGray's /Gamma is a single NUMBER while the parser only accepted
+arrays — scalar /Gamma now parses. 77% → 0.6%.)
 
 (Fixed 2026-10-16: **degenerate clip paths kept the old clip** —
 pdfjs/bug1791583 (RATP transit map) washed the whole page in gradient
@@ -218,3 +221,12 @@ Type3 stencil downsample, no content loss; **image_luma8_icc** (35%)
 splits arbiters 2:2 (mutool with pdf-x, poppler with hayro) on ICC
 gray gamma convention, max_delta 23 — tone-choice difference, not a
 bug.)
+
+(Classified 2026-10-17, same three-way-variance family: **1908**
+(16.7%, mutool with pdf-x at 2.2% — hayro's red-channel handling is
+the outlier); **image_ccit_4** (16.1%) and **pdfbox/1628** (12.4%,
+Type3-glyph strokes) — mutool disagrees with both engines by similar
+amounts on downsampling/rasterization choices; **bug1743245** (12.3%)
+— thin-line (lineWidth < 1 after transform) policy: every engine
+rescales hairlines differently (pdf.js getScaleForStroking, hayro,
+mutool, pdf-x min_device_width), mutool splits ~20% from both.)

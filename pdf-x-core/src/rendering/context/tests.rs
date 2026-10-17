@@ -840,6 +840,30 @@ fn calgray_fill_matches_pdfjs_conversion() {
     };
     assert!((v - 1.0).abs() < 0.01, "v={v}");
 
+    // /Gamma is a single number (pdfjs/calgray p1: γ=5). A=0.5 with γ=5
+    // gives val = 295.8·(0.5^5)^(1/3) − 40.8 ≈ 52 — the scalar-γ regression
+    // fell back to γ=1 (≈ 167).
+    let cs5 = PDFObject::Array(smallvec![
+        Box::new(PDFObject::Name("CalGray".to_string())),
+        Box::new(PDFObject::Dictionary(HashMap::from([
+            (
+                "WhitePoint".to_string(),
+                PDFObject::Array(smallvec![
+                    Box::new(PDFObject::Number(1.0)),
+                    Box::new(PDFObject::Number(1.0)),
+                    Box::new(PDFObject::Number(1.0)),
+                ]),
+            ),
+            ("Gamma".to_string(), PDFObject::Number(5.0)),
+        ]))),
+    ]);
+    let color = color_from_color_space(&cs5, &[PDFObject::Number(0.5)], &mut None)
+        .expect("scalar /Gamma should parse");
+    let Color::Gray(v) = color else {
+        panic!("expected gray color, got {color:?}");
+    };
+    assert!((v * 255.0 - 52.0).abs() < 2.0, "v*255={}", v * 255.0);
+
     // Invalid WhitePoint (Y≠1) is unusable per the pdf.js constructor.
     let bad = PDFObject::Array(smallvec![
         Box::new(PDFObject::Name("CalGray".to_string())),
