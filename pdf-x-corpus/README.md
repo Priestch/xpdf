@@ -215,6 +215,17 @@ RATIOS with a 2-byte tie-break — raw counts let the high 0x00 bytes
 "hit" as 1-byte code 0 and out-score the correct reading. 16.4% →
 3.0% vs hayro; the residue is glyph-AA tolerance.)
 
+(Fixed 2026-10-17: **Indexed color spaces over Separation/DeviceN
+bases** — pdfbox/682 uses `/Indexed [/Separation /Black /DeviceGray
+{1 exch sub}] 2 <00 df ff>`; `indexed_base` has no Separation arm, so
+the base fell back to RGB and the 1-component tint palette was misread
+as 3-byte RGB entries (whole regions cyan, 37.3% sig; mutool agreed
+with hayro). The lookup table is now run through the tint transform
+(`expand_separation_cs`) into an RGB table before index-expanding —
+pdf.js IndexedCS.getRgbBuffer resolves through the base space the same
+way. 37.3% → 7.4% vs hayro on p0; p1's small shift (2.3 → 3.9%)
+arbitrates as three-way variance (mutool ~15-16% from both).)
+
 (Classified 2026-10-16: **image_inline_3** (35%) is a three-way filter
 variance — mutool disagrees with BOTH engines by ~36% on the same
 Type3 stencil downsample, no content loss; **image_luma8_icc** (35%)

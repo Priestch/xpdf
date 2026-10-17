@@ -891,3 +891,37 @@ fn remap_to_cids_prefers_two_byte_reading() {
     let out = remap_text_bytes_to_cids(&[0x00, 0x43], &cmap).expect("remap");
     assert_eq!(out, vec![0x00, 0x26], "code 0x0043 -> CID 0x26 (GID 38)");
 }
+
+#[test]
+fn indexed_over_separation_base_expands_through_tint() {
+    // pdfbox/682: /Indexed [/Separation /Black /DeviceGray {1 exch sub}] 2
+    // <00 df ff> — palette entries are TINT samples. Index 0 (tint 0 →
+    // gray 1) must expand to white, not be misread as an RGB triplet.
+    let cs = PDFObject::Array(smallvec![
+        Box::new(PDFObject::Name("Indexed".to_string())),
+        Box::new(PDFObject::Array(smallvec![
+            Box::new(PDFObject::Name("Separation".to_string())),
+            Box::new(PDFObject::Name("Black".to_string())),
+            Box::new(PDFObject::Name("DeviceGray".to_string())),
+            // Type 2 with C0=[1] C1=[0] inverts like {1 exch sub}.
+            Box::new(PDFObject::Dictionary(HashMap::from([
+                ("FunctionType".to_string(), PDFObject::Number(2.0)),
+                (
+                    "C0".to_string(),
+                    PDFObject::Array(smallvec![Box::new(PDFObject::Number(1.0))]),
+                ),
+                (
+                    "C1".to_string(),
+                    PDFObject::Array(smallvec![Box::new(PDFObject::Number(0.0))]),
+                ),
+            ]))),
+        ])),
+        Box::new(PDFObject::Number(2.0)),
+        Box::new(PDFObject::HexString(vec![0x00, 0xdf, 0xff])),
+    ]);
+    let mut resolver_impl = TestResolver::new(HashMap::new());
+    let mut resolver: Option<&mut dyn PageResolver> = Some(&mut resolver_impl);
+    let (rgb, expanded) = expand_indexed_cs(&[0, 2, 1], Some(&cs), &mut resolver, 8, 3, 1);
+    assert!(expanded, "should expand");
+    assert_eq!(rgb, vec![255, 255, 255, 0, 0, 0, 32, 32, 32]);
+}

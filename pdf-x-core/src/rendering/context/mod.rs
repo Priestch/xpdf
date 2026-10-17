@@ -2377,6 +2377,12 @@ pub(super) fn expand_indexed_cs(
     // unrecognizable, matching the previous behavior.
     let base = indexed_base(&cs_arr[1], resolver).unwrap_or(IndexedBase::Rgb);
     let base_channels = base.channels();
+    // Separation/DeviceN base spaces are absent from `indexed_base` — their
+    // palette entries are TINT samples, not device values. pdfbox/682 uses
+    // /Indexed over /Separation /Black with an inverting tint; without this
+    // the base falls back to RGB and the 1-component palette is misread.
+    // After the LUT is fetched below it is run through the tint transform.
+    let separation_base = is_separation_base(&cs_arr[1], resolver);
 
     // Get lookup table (inline String/HexString/Stream or Ref).
     let lut = match &*cs_arr[3] {
@@ -2426,6 +2432,19 @@ pub(super) fn expand_indexed_cs(
         .map(|value| value as u32)
         .unwrap_or(255);
 
+    // Separation/DeviceN base: palette bytes are tint samples — expand the
+    // lookup itself through the tint transform to RGB (pdf.js
+    // IndexedCS.getRgbBuffer resolves through the base space the same way),
+    // then index-expand as a plain RGB table.
+    let (base, base_channels, lut) = if separation_base {
+        match expand_separation_cs(&lut, Some(&cs_arr[1]), resolver) {
+            Some(rgb_lut) => (IndexedBase::Rgb, 3, rgb_lut),
+            None => (base, base_channels, lut),
+        }
+    } else {
+        (base, base_channels, lut)
+    };
+
     let expanded = expand_indexed(
         data,
         &lut,
@@ -2438,6 +2457,16 @@ pub(super) fn expand_indexed_cs(
     // Map the base-space values to RGB so the caller's "DeviceRGB" tag is
     // truthful regardless of the actual base family.
     (base.to_rgb(expanded), true)
+}
+
+/// Whether an Indexed color space's base entry resolves to Separation or
+/// DeviceN (indirect refs included).
+fn is_separation_base(base: &PDFObject, resolver: &mut Option<&mut dyn PageResolver>) -> bool {
+    let resolved = resolve_object_clone(base.clone(), resolver).unwrap_or_else(|| base.clone());
+    matches!(resolved, PDFObject::Array(arr) if matches!(
+        arr.first().map(|v| v.as_ref()),
+        Some(PDFObject::Name(n)) if n == "Separation" || n == "DeviceN"
+    ))
 }
 
 pub(super) fn is_indexed_color_space(
