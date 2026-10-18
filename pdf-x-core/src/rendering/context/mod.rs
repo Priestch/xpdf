@@ -3678,6 +3678,29 @@ pub(super) fn image_mask_paint_one(dict: &HashMap<String, PDFObject>) -> bool {
 /// Apply /Decode array inversion. Each pair [min max] in the array
 /// controls one component. When [1 0], the component is inverted (255 - v).
 /// When [0 1] (default), no change. Only 8-bpc is handled.
+/// Whether an image's /Decode array is non-default for an INDEXED space:
+/// a single [dmax dmin] pair with dmin > dmax inverts the palette index
+/// (pdfjs/issue10339 uses [255 0]). Per pdf.js `image.js`, Decode applies to
+/// the raw index samples BEFORE palette lookup.
+pub(super) fn indexed_decode_inverts(decode: Option<&[Box<PDFObject>]>) -> bool {
+    let Some(decode) = decode else { return false };
+    if decode.len() != 2 {
+        return false;
+    }
+    matches!((&*decode[0], &*decode[1]),
+        (PDFObject::Number(min), PDFObject::Number(max)) if min > max)
+}
+
+/// Invert 8-bit palette indices (v → hi − v for the [hi lo] Decode pair).
+pub(super) fn invert_indexed_samples(data: &[u8], decode: &[Box<PDFObject>]) -> Vec<u8> {
+    let hi = match &*decode[0] {
+        PDFObject::Number(v) => *v,
+        _ => 255.0,
+    };
+    let hi = hi.clamp(0.0, 255.0) as u8;
+    data.iter().map(|&v| hi - v).collect()
+}
+
 pub(super) fn apply_decode_inversion(data: &[u8], decode: &[Box<PDFObject>], bpc: u8) -> Vec<u8> {
     if bpc != 8 {
         return data.to_vec();

@@ -496,11 +496,26 @@ impl<'a, D: Device> RenderingContext<'a, D> {
                 (decoded_data, decoded_bpc)
             };
 
-        // Handle Indexed color space: [/Indexed baseCS hival lookup_table]
-        let (decoded_data, color_expanded) = {
+        // Handle Indexed color space: [/Indexed baseCS hival lookup_table].
+        // /Decode on an Indexed image applies to the palette INDEX (pdf.js
+        // image.js applies decode before lookup) — invert the samples first
+        // (pdfjs/issue10339's [255 0]) and remember it so the later RGB-stage
+        // inversion is skipped.
+        let (decoded_data, color_expanded, indexed_decode_applied) = {
             let cs_obj = xobject_dict.get("ColorSpace").cloned();
+            let decode_arr = match xobject_dict.get("Decode") {
+                Some(PDFObject::Array(a)) => Some(a),
+                _ => None,
+            };
+            let indexed_decode_applied = decoded_bpc == 8
+                && is_indexed_color_space(cs_obj.as_ref(), &mut self.resolver)
+                && indexed_decode_inverts(decode_arr.as_deref().map(|a| &a[..]));
+            let decoded_data = match (indexed_decode_applied, decode_arr) {
+                (true, Some(a)) => invert_indexed_samples(&decoded_data, &a),
+                _ => decoded_data,
+            };
             let mut resolver = self.resolver.take();
-            let result = expand_indexed_cs(
+            let (expanded, color_expanded) = expand_indexed_cs(
                 &decoded_data,
                 cs_obj.as_ref(),
                 &mut resolver,
@@ -509,7 +524,7 @@ impl<'a, D: Device> RenderingContext<'a, D> {
                 decoded_height,
             );
             self.resolver = resolver;
-            result
+            (expanded, color_expanded, indexed_decode_applied)
         };
         let decoded_bpc = if color_expanded { 8 } else { decoded_bpc };
 
@@ -592,7 +607,7 @@ impl<'a, D: Device> RenderingContext<'a, D> {
         // `mask_paint_one` (which bit paints); also inverting samples here
         // double-applies Decode (image_mask.pdf Decode [1 0] painted ~6% of
         // the page instead of ~55%). Inline masks already skip this path.
-        let decoded_data = if !was_cmyk && !is_image_mask {
+        let decoded_data = if !was_cmyk && !is_image_mask && !indexed_decode_applied {
             if let Some(decode_arr) = decode_arr {
                 apply_decode_inversion(&decoded_data, decode_arr, decoded_bpc)
             } else {

@@ -940,9 +940,10 @@ fn devicen_image_multi_component_tints_evaluate_per_pixel() {
             Box::new(PDFObject::Name("C".to_string())),
         ])),
         Box::new(PDFObject::Name("DeviceRGB".to_string())),
-        Box::new(PDFObject::Dictionary(HashMap::from([
-            ("FunctionType".to_string(), PDFObject::Number(4.0)),
-        ]))),
+        Box::new(PDFObject::Dictionary(HashMap::from([(
+            "FunctionType".to_string(),
+            PDFObject::Number(4.0)
+        ),]))),
     ]);
     // Program: swap the last two components ({exch}): out = (a, c, b).
     let program = b"{ exch }";
@@ -976,4 +977,26 @@ fn devicen_image_multi_component_tints_evaluate_per_pixel() {
     // Pixel 1 = (0, 128, 255) → {exch} → (0, 255, 128)
     // Pixel 2 = (255, 0, 128) → (255, 128, 0)
     assert_eq!(rgb, vec![0, 255, 128, 255, 128, 0]);
+}
+
+#[test]
+fn indexed_image_decode_inverts_palette_indices() {
+    // pdfjs/issue10339: /Indexed image with /Decode [255 0] — the decode
+    // pair maps the palette INDEX (v → 255 − v) before lookup, not the
+    // expanded RGB afterwards.
+    assert!(indexed_decode_inverts(None) == false);
+    let dmax = Box::new(PDFObject::Number(255.0));
+    let dmin = Box::new(PDFObject::Number(0.0));
+    let decode = vec![dmax, dmin];
+    assert!(indexed_decode_inverts(Some(&decode)));
+    // Default order [0 255] is NOT an inversion.
+    let normal = vec![
+        Box::new(PDFObject::Number(0.0)),
+        Box::new(PDFObject::Number(255.0)),
+    ];
+    assert!(!indexed_decode_inverts(Some(&normal)));
+    assert_eq!(
+        invert_indexed_samples(&[0, 3, 255], &decode),
+        vec![255, 252, 0]
+    );
 }

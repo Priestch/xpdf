@@ -215,6 +215,14 @@ RATIOS with a 2-byte tie-break — raw counts let the high 0x00 bytes
 "hit" as 1-byte code 0 and out-score the correct reading. 16.4% →
 3.0% vs hayro; the residue is glyph-AA tolerance.)
 
+(Fixed 2026-10-18: **/Decode on Indexed images inverted the wrong
+stage** — an Indexed image's /Decode pair ([255 0] in pdfjs/issue10339)
+maps the palette INDEX before lookup (pdf.js image.js); pdf-x applied
+the inversion after expanding to RGB, swapping the gradient's
+direction (34.3% sig; mutool 0.00% with hayro). Indices are now
+inverted before palette lookup and the RGB-stage inversion is skipped
+when it already ran. 34.3% → 0.00%.)
+
 (Fixed 2026-10-18 after scaling to 150/category: **multi-component
 DeviceN image tints** — expand_separation_cs evaluated a 256-entry
 1-D LUT per sample byte, which is only valid for single-tint
