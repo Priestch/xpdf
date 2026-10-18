@@ -215,6 +215,14 @@ RATIOS with a 2-byte tie-break — raw counts let the high 0x00 bytes
 "hit" as 1-byte code 0 and out-score the correct reading. 16.4% →
 3.0% vs hayro; the residue is glyph-AA tolerance.)
 
+(Fixed 2026-10-18 after scaling to 150/category: **multi-component
+DeviceN image tints** — expand_separation_cs evaluated a 256-entry
+1-D LUT per sample byte, which is only valid for single-tint
+Separation spaces; a 3-colorant DeviceN image (pdfjs/colorspace_sin/
+cos/atan, ~86% sig, mutool with hayro) has a 3-byte tint vector PER
+PIXEL. Component count now selects the path: 1 → LUT (unchanged),
+n > 1 → chunks_exact(n) per-pixel tint evaluation. 86% → 0%.)
+
 (Fixed 2026-10-17: **Indexed color spaces over Separation/DeviceN
 bases** — pdfbox/682 uses `/Indexed [/Separation /Black /DeviceGray
 {1 exch sub}] 2 <00 df ff>`; `indexed_base` has no Separation arm, so

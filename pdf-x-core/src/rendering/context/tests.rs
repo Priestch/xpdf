@@ -925,3 +925,55 @@ fn indexed_over_separation_base_expands_through_tint() {
     assert!(expanded, "should expand");
     assert_eq!(rgb, vec![255, 255, 255, 0, 0, 0, 32, 32, 32]);
 }
+
+#[test]
+fn devicen_image_multi_component_tints_evaluate_per_pixel() {
+    // pdfjs/colorspace_sin: a 3-colorant DeviceN image — each PIXEL is a
+    // 3-component tint vector, so per-byte LUT lookups are meaningless.
+    // Program: { pop exch 360 mul sin 2 add 4 div ... } — output depends on
+    // the SECOND component; use a simple identity to check grouping.
+    let cs = PDFObject::Array(smallvec![
+        Box::new(PDFObject::Name("DeviceN".to_string())),
+        Box::new(PDFObject::Array(smallvec![
+            Box::new(PDFObject::Name("A".to_string())),
+            Box::new(PDFObject::Name("B".to_string())),
+            Box::new(PDFObject::Name("C".to_string())),
+        ])),
+        Box::new(PDFObject::Name("DeviceRGB".to_string())),
+        Box::new(PDFObject::Dictionary(HashMap::from([
+            ("FunctionType".to_string(), PDFObject::Number(4.0)),
+        ]))),
+    ]);
+    // Program: swap the last two components ({exch}): out = (a, c, b).
+    let program = b"{ exch }";
+    let cs = match cs {
+        PDFObject::Array(mut arr) => {
+            arr[3] = Box::new(PDFObject::Stream {
+                dict: HashMap::from([
+                    ("FunctionType".to_string(), PDFObject::Number(4.0)),
+                    (
+                        "Range".to_string(),
+                        PDFObject::Array(smallvec![
+                            Box::new(PDFObject::Number(0.0)),
+                            Box::new(PDFObject::Number(1.0)),
+                            Box::new(PDFObject::Number(0.0)),
+                            Box::new(PDFObject::Number(1.0)),
+                            Box::new(PDFObject::Number(0.0)),
+                            Box::new(PDFObject::Number(1.0)),
+                        ]),
+                    ),
+                ]),
+                data: program.to_vec(),
+            });
+            PDFObject::Array(arr)
+        }
+        _ => unreachable!(),
+    };
+    let mut resolver_impl = TestResolver::new(HashMap::new());
+    let mut resolver: Option<&mut dyn PageResolver> = Some(&mut resolver_impl);
+    let rgb = expand_separation_cs(&[0, 128, 255, 255, 0, 128], Some(&cs), &mut resolver)
+        .expect("DeviceN image should convert");
+    // Pixel 1 = (0, 128, 255) → {exch} → (0, 255, 128)
+    // Pixel 2 = (255, 0, 128) → (255, 128, 0)
+    assert_eq!(rgb, vec![0, 255, 128, 255, 128, 0]);
+}

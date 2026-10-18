@@ -2306,29 +2306,69 @@ pub(super) fn expand_separation_cs(
         _ => return None,
     }
 
-    // Tint lookups only depend on the sample byte, so a 256-entry LUT
-    // amortizes the tint-transform evaluation.
-    let mut lut = [[0u8; 3]; 256];
-    let mut any_color = false;
-    for (sample, entry) in lut.iter_mut().enumerate() {
-        let args = [PDFObject::Number(sample as f64 / 255.0)];
-        if let Some(color) = color_from_color_space(&resolved_cs, &args, resolver) {
-            *entry = [color.r(), color.g(), color.b()];
-            any_color = true;
+    // Component count: Separation has one tint; DeviceN has one per colorant
+    // (PDF §8.6.6.4). Multi-component samples are grouped per pixel — a
+    // 1-D LUT only works for the single-tint case (pdfjs/colorspace_sin is
+    // a 3-colorant DeviceN image whose per-byte lookups are meaningless).
+    let components = if resolved_cs_arr_name(&resolved_cs) == Some("Separation") {
+        1
+    } else {
+        match cs_arr.get(1).and_then(|v| v.as_ref().as_array()) {
+            Some(colorants) => colorants.len().max(1),
+            None => 1,
         }
-    }
-    if !any_color {
-        // e.g. a /None colorant: no visible output — leave data untouched
-        // (the fill-color path handles that case for vector content).
-        return None;
-    }
+    };
 
-    let mut out = Vec::with_capacity(data.len() * 3);
-    for &sample in data {
-        let [r, g, b] = lut[sample as usize];
-        out.extend_from_slice(&[r, g, b]);
+    if components == 1 {
+        // Tint lookups only depend on the sample byte, so a 256-entry LUT
+        // amortizes the tint-transform evaluation.
+        let mut lut = [[0u8; 3]; 256];
+        let mut any_color = false;
+        for (sample, entry) in lut.iter_mut().enumerate() {
+            let args = [PDFObject::Number(sample as f64 / 255.0)];
+            if let Some(color) = color_from_color_space(&resolved_cs, &args, resolver) {
+                *entry = [color.r(), color.g(), color.b()];
+                any_color = true;
+            }
+        }
+        if !any_color {
+            // e.g. a /None colorant: no visible output — leave data untouched
+            // (the fill-color path handles that case for vector content).
+            return None;
+        }
+
+        let mut out = Vec::with_capacity(data.len() * 3);
+        for &sample in data {
+            let [r, g, b] = lut[sample as usize];
+            out.extend_from_slice(&[r, g, b]);
+        }
+        Some(out)
+    } else {
+        // Per-pixel tint vectors: evaluate the transform for each
+        // n-component group.
+        let mut out = Vec::with_capacity(data.len() / components * 3);
+        for pixel in data.chunks_exact(components) {
+            let args: Vec<PDFObject> = pixel
+                .iter()
+                .map(|&sample| PDFObject::Number(sample as f64 / 255.0))
+                .collect();
+            match color_from_color_space(&resolved_cs, &args, resolver) {
+                Some(color) => out.extend_from_slice(&[color.r(), color.g(), color.b()]),
+                None => out.extend_from_slice(&[0, 0, 0]),
+            }
+        }
+        Some(out)
     }
-    Some(out)
+}
+
+fn resolved_cs_arr_name(cs: &PDFObject) -> Option<&str> {
+    match cs {
+        PDFObject::Array(arr) => match arr.first().map(|v| v.as_ref()) {
+            Some(PDFObject::Name(n)) => Some(n.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 pub(super) fn expand_indexed_cs(
