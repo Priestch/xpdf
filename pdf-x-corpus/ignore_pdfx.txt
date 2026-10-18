@@ -10,9 +10,15 @@ corpus/0380221
 corpus/0731182
 corpus/0942791
 custom/font_cid_1
+pdfbox/2137  # render: Tj outside text object
+pdfbox/2163  # pathological render perf: >5min CPU single page (image half-size decode loop?)
+pdfbox/2347  # open: Encrypt dict must be a dictionary
 pdfbox/390
 pdfbox/647
 pdfjs/boundingBox_invalid
 pdfjs/bug1064894
 pdfjs/bug1077808
 pdfjs/bug1140761
+pdfjs/issue10388  # render: TJ outside text object
+pdfjs/issue10438  # open: Object 2 not found in xref
+pdfjs/issue11230  # render: 0 pages in range
