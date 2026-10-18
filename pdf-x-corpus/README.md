@@ -215,6 +215,13 @@ RATIOS with a 2-byte tie-break — raw counts let the high 0x00 bytes
 "hit" as 1-byte code 0 and out-score the correct reading. 16.4% →
 3.0% vs hayro; the residue is glyph-AA tolerance.)
 
+(Classified 2026-10-18: **custom/path_rendering_14** (71%) — thin-line
+stroke rendering, mutool AND poppler ~77% from both engines (same
+family as bug1743245); **pdfjs/issue1096** (30% on p5/p6, ~10%
+elsewhere) — text-stroke AA/placement variance, mutool 12% from hayro
+/ 30% from pdf-x with pixel-shifted glyph strokes, no missing
+content.)
+
 (Fixed 2026-10-18: **/Decode on Indexed images inverted the wrong
 stage** — an Indexed image's /Decode pair ([255 0] in pdfjs/issue10339)
 maps the palette INDEX before lookup (pdf.js image.js); pdf-x applied
