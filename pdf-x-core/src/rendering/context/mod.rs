@@ -2218,9 +2218,9 @@ fn indexed_base(
 
     match base {
         PDFObject::Name(n) => match n.as_str() {
-            "DeviceRGB" | "CalRGB" => Some(IndexedBase::Rgb),
-            "DeviceGray" | "CalGray" => Some(IndexedBase::Gray),
-            "DeviceCMYK" => Some(IndexedBase::Cmyk),
+            "DeviceRGB" | "CalRGB" | "RGB" => Some(IndexedBase::Rgb),
+            "DeviceGray" | "CalGray" | "G" => Some(IndexedBase::Gray),
+            "DeviceCMYK" | "CMYK" => Some(IndexedBase::Cmyk),
             "Lab" => {
                 let (xw, yw, zw, amin, amax, bmin, bmax) = parse_lab_params(&[]);
                 Some(IndexedBase::Lab {
@@ -2236,8 +2236,9 @@ fn indexed_base(
             _ => None,
         },
         PDFObject::Array(arr) if !arr.is_empty() => match name_of(&arr[0]) {
-            Some("CalRGB") => Some(IndexedBase::Rgb),
-            Some("CalGray") => Some(IndexedBase::Gray),
+            Some("CalRGB") | Some("RGB") => Some(IndexedBase::Rgb),
+            Some("CalGray") | Some("G") => Some(IndexedBase::Gray),
+            Some("CMYK") => Some(IndexedBase::Cmyk),
             Some("Lab") => {
                 let (xw, yw, zw, amin, amax, bmin, bmax) = parse_lab_params(arr);
                 Some(IndexedBase::Lab {
@@ -2409,7 +2410,8 @@ pub(super) fn expand_indexed_cs(
         _ => return (data.to_vec(), false),
     };
 
-    if !matches!(&*cs_arr[0], PDFObject::Name(n) if n == "Indexed") {
+    // "I" is the inline-image abbreviation for Indexed (PDF §8.9.7.2).
+    if !matches!(&*cs_arr[0], PDFObject::Name(n) if n == "Indexed" || n == "I") {
         return (data.to_vec(), false);
     }
 
@@ -2537,7 +2539,7 @@ pub(super) fn is_indexed_color_space(
     matches!(
         cs,
         PDFObject::Array(arr)
-            if matches!(arr.first().map(|item| item.as_ref()), Some(PDFObject::Name(name)) if name == "Indexed")
+            if matches!(arr.first().map(|item| item.as_ref()), Some(PDFObject::Name(name)) if name == "Indexed" || name == "I")
     )
 }
 

@@ -215,6 +215,17 @@ RATIOS with a 2-byte tie-break — raw counts let the high 0x00 bytes
 "hit" as 1-byte code 0 and out-score the correct reading. 16.4% →
 3.0% vs hayro; the residue is glyph-AA tolerance.)
 
+(Fixed 2026-10-18, partial: **inline-image Indexed abbreviation** —
+inline images use abbreviated operators/dictionaries (`/CS [/I /RGB 10
+<lut>]`, PDF §8.9.7.2) but expand_indexed_cs/indexed_base only matched
+the full names, so inline Indexed images skipped palette expansion
+(pdfbox/2385_1's green map legend, 4 → 140 green px). The DOMINANT
+2385_1 defect is elsewhere: read_inline_image_data's heuristic EI scan
+truncates ~262 KB binary inline images at in-data "EI" byte pairs and
+desyncs the parser (only 2 of many images render, then interpretation
+silently stops) — fix per pdf.js makeInlineImage: read exactly
+W·H·bpc·components/8 bytes, heuristic as fallback only.)
+
 (Classified 2026-10-18: **custom/path_rendering_14** (71%) — thin-line
 stroke rendering, mutool AND poppler ~77% from both engines (same
 family as bug1743245); **pdfjs/issue1096** (30% on p5/p6, ~10%
