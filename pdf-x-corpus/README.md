@@ -215,6 +215,19 @@ RATIOS with a 2-byte tie-break — raw counts let the high 0x00 bytes
 "hit" as 1-byte code 0 and out-score the correct reading. 16.4% →
 3.0% vs hayro; the residue is glyph-AA tolerance.)
 
+(Fixed 2026-10-18: **inline-image EI scanner truncated binary
+images** — two stacked defects, both fixed per pdf.js
+`Parser.findDefaultInlineStreamEnd` (issue11124): (1) a pdf-x-invented
+"preceding boundary" check rejected real EIs (the last byte of binary
+image data is arbitrary — pdfbox/2385_1's first 262 KB image swallowed
+2,992,940 bytes, nearly the whole 3 MB stream, and interpretation
+ended after 566 of 135,826 ops); (2) no validation that the bytes
+AFTER a candidate EI lex as operands + a known command — now required,
+with whole-word exact-command decomposition ("still" ≠ s+t+i+l+l).
+Five collateral pages improved (2385_1 p0/p1, 2385_2, issue10614,
+1794). 2385_1 p1 26.9% → 13.7%; the residue is the thin-line stroke
+variance class.)
+
 (Fixed 2026-10-18, partial: **inline-image Indexed abbreviation** —
 inline images use abbreviated operators/dictionaries (`/CS [/I /RGB 10
 <lut>]`, PDF §8.9.7.2) but expand_indexed_cs/indexed_base only matched

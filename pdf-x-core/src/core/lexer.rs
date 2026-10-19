@@ -84,6 +84,78 @@ fn is_inline_image_boundary(byte: Option<u8>) -> bool {
     })
 }
 
+/// Whether the bytes following a candidate `EI` lex as content-stream
+/// operands ending in a KNOWN command — the pdf.js check that the "EI"
+/// isn't image data (`Parser.findDefaultInlineStreamEnd`, fixes
+/// issue11124.pdf). Binary data that happens to be ASCII-ish and contains
+/// "EI" fails this: its following bytes don't form operands + a valid
+/// operator.
+fn inline_image_ei_leads_to_known_command(following: &[u8]) -> bool {
+    let mut rest = following;
+    while !rest.is_empty() {
+        let first = rest[0];
+        if matches!(first, 0x00 | 0x09 | 0x0A | 0x0C | 0x0D | 0x20) {
+            rest = &rest[1..];
+            continue;
+        }
+        if first == b'/' {
+            let end = rest
+                .iter()
+                .position(|&b| matches!(b, 0x00 | 0x09 | 0x0A | 0x0C | 0x0D | 0x20))
+                .unwrap_or(rest.len());
+            if end == 1 {
+                return false;
+            }
+            rest = &rest[end..];
+            continue;
+        }
+        if first.is_ascii_digit() || first == b'-' || first == b'+' || first == b'.' {
+            let end = rest
+                .iter()
+                .position(|&b| !(b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'+')))
+                .unwrap_or(rest.len());
+            if end == 0 || rest[..end].iter().filter(|&&b| b.is_ascii_digit()).count() == 0 {
+                return false;
+            }
+            rest = &rest[end..];
+            continue;
+        }
+        let end = rest
+            .iter()
+            .position(|&b| matches!(b, 0x00 | 0x09 | 0x0A | 0x0C | 0x0D | 0x20))
+            .unwrap_or(rest.len());
+        // The whole word must decompose into known commands (single op or
+        // glued like "Qq"). A word merely STARTING with a command ("still"
+        // starts with "s") is image data, matching pdf.js's whole-token Cmd
+        // lookup.
+        return word_decomposes_into_known_commands(&rest[..end]);
+    }
+    false
+}
+
+fn word_decomposes_into_known_commands(word: &[u8]) -> bool {
+    let mut offset = 0;
+    while offset < word.len() {
+        // Find the longest EXACT known command starting at offset. Exact
+        // commands only — the prefix set exists for glued-lexing and its
+        // single letters ("t" of "true") would let arbitrary ASCII like
+        // "still" decompose (s+t+i+l+l).
+        let mut best: usize = 0;
+        for len in 1..=(word.len() - offset) {
+            match std::str::from_utf8(&word[offset..offset + len]) {
+                Ok(tok) if KNOWN_COMMANDS.contains(&tok) => best = len,
+                Ok(_) => break,
+                Err(_) => break,
+            }
+        }
+        if best == 0 {
+            return false;
+        }
+        offset += best;
+    }
+    true
+}
+
 /// PDF Lexer for tokenizing PDF syntax.
 ///
 /// This is analogous to PDF.js's Lexer class which tokenizes the PDF byte stream
@@ -777,11 +849,21 @@ impl Lexer {
                         let has_ei_delimiter = following
                             .first()
                             .is_none_or(|byte| Self::is_whitespace(*byte as i32));
-                        let has_ei_prefix_boundary = is_inline_image_boundary(data.last().copied());
+                        // pdf.js issue11124 check: the bytes after a real EI
+                        // must lex into operands + a known command. There is
+                        // deliberately NO preceding-boundary check — the last
+                        // byte of binary image data is arbitrary (pdfbox/
+                        // 2385_1's real EI follows a raw image byte).
+                        let following_long = self
+                            .stream
+                            .peek_bytes(remaining.min(75))
+                            .unwrap_or_default();
+                        let leads_to_command =
+                            inline_image_ei_leads_to_known_command(&following_long);
 
-                        if has_ei_prefix_boundary
-                            && has_ei_delimiter
+                        if has_ei_delimiter
                             && is_inline_image_ascii_context(&following)
+                            && leads_to_command
                         {
                             // Consume the byte past "I" so the lexer is ready for
                             // the next content-stream token.
@@ -1579,5 +1661,31 @@ mod object_mode_tests {
             }
         }
         assert_eq!(cmds, vec!["stream", "startxref"]);
+    }
+}
+
+#[cfg(test)]
+mod ei_validation_tests {
+    use super::*;
+
+    #[test]
+    fn ei_validation_cases() {
+        // Real content after EI: operands then a known command.
+        assert!(inline_image_ei_leads_to_known_command(
+            b" Q\nq 541.44 0 0 -223.2"
+        ));
+        assert!(inline_image_ei_leads_to_known_command(b"\nQ q"));
+        // Image data: "still" does not decompose into known commands.
+        assert!(!inline_image_ei_leads_to_known_command(
+            b" still image data\nEI Q"
+        ));
+        // Glued commands are fine.
+        assert!(inline_image_ei_leads_to_known_command(
+            b" Qq 1 0 0 1 0 0 cm"
+        ));
+        // Empty/garbage.
+        assert!(!inline_image_ei_leads_to_known_command(
+            b"\n\x89\x50\x4e\x47"
+        ));
     }
 }
