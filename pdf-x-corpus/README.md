@@ -215,6 +215,15 @@ RATIOS with a 2-byte tie-break — raw counts let the high 0x00 bytes
 "hit" as 1-byte code 0 and out-score the correct reading. 16.4% →
 3.0% vs hayro; the residue is glyph-AA tolerance.)
 
+(Classified 2026-10-19: **pdfbox/2296** (16-22% across p0-p3) — one
+DeviceGray DCT JPEG (A85-wrapped) drawn large; mutool splits ~10% from
+hayro / 16-23% from pdf-x and BOTH engines are far lighter than a raw
+libjpeg decode in the same spot — the page's tones are dominated by
+each engine's gray-JPEG interpretation, mutual deltas are downscale/AA
+variance. Not a pdf-x defect. Also un-ignored pdfbox/2163: its >5 min
+pathological render self-healed with the EI/Indexed repairs — 0.09s,
+7.1% vs mutool, 476/476.)
+
 (Fixed 2026-10-19: **OTTO/CFF fonts under CIDFontType2 used GID=CID**
 — pdfjs/bug1186827 embeds an OpenType/CFF (OTTO sfnt) font via
 /FontFile2 with Type0 /Identity-H; the spec-default identity
