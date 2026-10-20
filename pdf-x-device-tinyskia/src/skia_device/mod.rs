@@ -645,6 +645,11 @@ pub struct StoredFont {
     gid_glyph_cache: HashMap<u16, Option<tiny_skia::Path>>,
     /// Render composite text bytes as raw big-endian CIDs/GIDs.
     raw_cid_codes: bool,
+    /// True when the "TrueType" data is actually OpenType/CFF (OTTO sfnt).
+    /// CIDFontType2 identity GID=CID logic then yields wrong glyphs — the
+    /// font's cmap must mediate (pdf.js bug 1186827: OTTO under
+    /// CIDFontType2 keeps the cmap-based TrueType route).
+    is_opentype_cff: bool,
     /// Whether raw CID text uses vertical writing metrics.
     cid_vertical: bool,
     /// Default vertical metrics from `/DW2`: (v1, w1).
@@ -694,6 +699,7 @@ impl StoredFont {
                 cid_glyph_cache: HashMap::new(),
                 gid_glyph_cache: HashMap::new(),
                 raw_cid_codes: false,
+                is_opentype_cff: false,
                 cid_vertical: false,
                 cid_dw2: (880.0, -1000.0),
                 cid_widths2: HashMap::new(),
@@ -723,6 +729,7 @@ impl StoredFont {
             let face = ttf_parser::Face::parse(static_slice, 0)
                 .map_err(|e| format!("Failed to parse font with ttf_parser: {:?}", e))?;
 
+            let is_opentype_cff = static_slice.get(0..4) == Some(b"OTTO");
             Ok(StoredFont {
                 _data: arc_data,
                 font_type: FontType::TrueType { face, buzz_face },
@@ -733,6 +740,7 @@ impl StoredFont {
                 cid_glyph_cache: HashMap::new(),
                 gid_glyph_cache: HashMap::new(),
                 raw_cid_codes: false,
+                is_opentype_cff,
                 cid_vertical: false,
                 cid_dw2: (880.0, -1000.0),
                 cid_widths2: HashMap::new(),
@@ -793,7 +801,7 @@ impl StoredFont {
     pub fn uses_raw_cid_codes(&self) -> bool {
         match &self.font_type {
             FontType::Type1 { font } => self.raw_cid_codes || font.is_cid_cff(),
-            FontType::TrueType { .. } => self.raw_cid_codes,
+            FontType::TrueType { .. } => self.raw_cid_codes && !self.is_opentype_cff,
         }
     }
 

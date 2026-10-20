@@ -215,6 +215,16 @@ RATIOS with a 2-byte tie-break — raw counts let the high 0x00 bytes
 "hit" as 1-byte code 0 and out-score the correct reading. 16.4% →
 3.0% vs hayro; the residue is glyph-AA tolerance.)
 
+(Fixed 2026-10-19: **OTTO/CFF fonts under CIDFontType2 used GID=CID**
+— pdfjs/bug1186827 embeds an OpenType/CFF (OTTO sfnt) font via
+/FontFile2 with Type0 /Identity-H; the spec-default identity
+CIDToGIDMap made pdf-x draw glyph #CID, but a CFF subset's GID order
+is arbitrary (TJ codes are Unicode code points here). Ported the pdf.js
+bug 1186827 heuristic (commit 0a024b505: OTTO under CIDFontType2 keeps
+the cmap-based TrueType route): StoredFont flags OTTO data and
+uses_raw_cid_codes then yields to cmap lookups. 17.3% → 12.7% vs
+hayro / 17.2% → 10.0% vs mutool; residue is glyph-AA on a tiny page.)
+
 (Fixed 2026-10-18: **inline-image EI scanner truncated binary
 images** — two stacked defects, both fixed per pdf.js
 `Parser.findDefaultInlineStreamEnd` (issue11124): (1) a pdf-x-invented
