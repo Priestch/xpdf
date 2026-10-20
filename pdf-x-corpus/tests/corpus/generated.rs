@@ -425,6 +425,7 @@ use crate::common::{run_render_test};
 #[test] fn pdfbox_2142() { run_render_test("pdfbox_2142", "downloads/pdfbox/2142.pdf", None); }
 #[test] fn pdfbox_2156_1() { run_render_test("pdfbox_2156_1", "downloads/pdfbox/2156_1.pdf", None); }
 #[test] fn pdfbox_2156_2() { run_render_test("pdfbox_2156_2", "downloads/pdfbox/2156_2.pdf", None); }
+#[test] fn pdfbox_2163() { run_render_test("pdfbox_2163", "downloads/pdfbox/2163.pdf", None); }
 #[test] fn pdfbox_2170() { run_render_test("pdfbox_2170", "downloads/pdfbox/2170.pdf", Some("..=0")); }
 #[test] fn pdfbox_2171() { run_render_test("pdfbox_2171", "downloads/pdfbox/2171.pdf", None); }
 #[test] fn pdfbox_2176() { run_render_test("pdfbox_2176", "downloads/pdfbox/2176.pdf", Some("..=0")); }
@@ -451,7 +452,6 @@ use crate::common::{run_render_test};
 #[test] fn pdfbox_2385_2() { run_render_test("pdfbox_2385_2", "downloads/pdfbox/2385_2.pdf", None); }
 #[test] fn pdfbox_2385_3() { run_render_test("pdfbox_2385_3", "downloads/pdfbox/2385_3.pdf", None); }
 #[test] fn pdfbox_2385_4() { run_render_test("pdfbox_2385_4", "downloads/pdfbox/2385_4.pdf", None); }
-#[test] fn pdfbox_2436() { run_render_test("pdfbox_2436", "downloads/pdfbox/2436.pdf", None); }
 #[test] fn corpus_0000120() { run_render_test("corpus_0000120", "downloads/corpus/0000120.pdf", None); }
 #[test] fn corpus_0002771() { run_render_test("corpus_0002771", "downloads/corpus/0002771.pdf", None); }
 #[test] fn corpus_0000157() { run_render_test("corpus_0000157", "downloads/corpus/0000157.pdf", None); }

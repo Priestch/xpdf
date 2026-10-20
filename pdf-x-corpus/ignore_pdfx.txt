@@ -11,7 +11,6 @@ corpus/0731182
 corpus/0942791
 custom/font_cid_1
 pdfbox/2137  # render: Tj outside text object
-pdfbox/2163  # pathological render perf: >5min CPU single page (image half-size decode loop?)
 pdfbox/2347  # open: Encrypt dict must be a dictionary
 pdfbox/390
 pdfbox/647
