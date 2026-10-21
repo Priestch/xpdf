@@ -8,6 +8,10 @@ impl<'a> SkiaDevice<'a> {
         shading: &pdf_x_core::rendering::shading::Shading,
         ctm: &[f64; 6],
     ) -> PDFResult<()> {
+        // Empty clip: nothing to paint.
+        if self.current_state().clip_empty {
+            return Ok(());
+        }
         let w = self.pixmap.width();
         let h = self.pixmap.height();
         let clip_mask = self.get_clip_mask();

@@ -4,6 +4,10 @@ use super::*;
 
 impl<'a> SkiaDevice<'a> {
     pub(super) fn draw_image(&mut self, image: ImageData, _transform: &[f64; 6]) -> PDFResult<()> {
+        // Empty clip: nothing to paint.
+        if self.current_state().clip_empty {
+            return Ok(());
+        }
         #[cfg(feature = "debug-logging")]
         eprintln!(
             "DEBUG: SkiaDevice::draw_image: {}x{}, transform=[{:?}]",

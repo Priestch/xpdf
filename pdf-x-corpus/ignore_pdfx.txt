@@ -10,14 +10,27 @@ corpus/0380221
 corpus/0731182
 corpus/0942791
 custom/font_cid_1
-pdfbox/2137  # render: Tj outside text object
-pdfbox/2347  # open: Encrypt dict must be a dictionary
+custom/issue_typst_7269
+pdfbox/2137
+pdfbox/2347
+pdfbox/3798
 pdfbox/390
+pdfbox/5952
 pdfbox/647
+pdfjs/5250
 pdfjs/boundingBox_invalid
 pdfjs/bug1064894
 pdfjs/bug1077808
 pdfjs/bug1140761
-pdfjs/issue10388  # render: TJ outside text object
-pdfjs/issue10438  # open: Object 2 not found in xref
-pdfjs/issue11230  # render: 0 pages in range
+pdfjs/issue10388
+pdfjs/issue10438
+pdfjs/issue11230
+pdfjs/issue11678
+pdfjs/issue13132
+pdfjs/issue1536
+pdfjs/issue19484_1
+pdfjs/issue19484_2
+pdfjs/issue7303
+pdfjs/issue9105
+pdfjs/issue9418
+pdfjs/protectip

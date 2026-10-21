@@ -103,6 +103,13 @@ impl<'a> SkiaDevice<'a> {
         paint: &Paint,
         stroke_props: &StrokeProps,
     ) -> PDFResult<()> {
+        // Empty clip: nothing to paint (skip before any path/mask work).
+        if self.current_state().clip_empty {
+            self.path_builder = PathBuilder::new();
+            self.path_has_ops = false;
+            return Ok(());
+        }
+
         // Take ownership of the path_builder and create a new one
         // (an empty or lone-move path paints nothing — not an error).
         self.path_subpath_open = false;
@@ -237,8 +244,11 @@ impl<'a> SkiaDevice<'a> {
                 // depends on it. With no path ops at all the clip is simply
                 // unchanged (PDF §8.5.4).
                 if had_ops {
-                    self.current_state_mut().clip_mask =
-                        Mask::new(self.pixmap.width(), self.pixmap.height());
+                    // Empty clip region: use the flag, NOT an all-zero Mask —
+                    // get_clip_mask() clones+pixel-mins the full mask on every
+                    // subsequent draw call (quadratic on pdfjs/bug1791583's
+                    // thousands of degenerate `m W n` wash suppressions).
+                    self.current_state_mut().clip_empty = true;
                 }
                 return Ok(());
             }
@@ -254,6 +264,10 @@ impl<'a> SkiaDevice<'a> {
 
         if let Some(mut mask) = Mask::new(self.pixmap.width(), self.pixmap.height()) {
             mask.fill_path(&path, fill_rule, true, transform);
+            // A real clip intersected with the empty region stays empty.
+            if self.current_state().clip_empty {
+                return Ok(());
+            }
             self.current_state_mut().clip_mask = match self.current_state().clip_mask.as_ref() {
                 Some(existing) => intersect_masks(existing, &mask),
                 None => Some(mask),
@@ -275,8 +289,11 @@ impl<'a> SkiaDevice<'a> {
                 // Degenerate but non-empty path: empty clip region (see
                 // clip_path).
                 if had_ops {
-                    self.current_state_mut().clip_mask =
-                        Mask::new(self.pixmap.width(), self.pixmap.height());
+                    // Empty clip region: use the flag, NOT an all-zero Mask —
+                    // get_clip_mask() clones+pixel-mins the full mask on every
+                    // subsequent draw call (quadratic on pdfjs/bug1791583's
+                    // thousands of degenerate `m W n` wash suppressions).
+                    self.current_state_mut().clip_empty = true;
                 }
                 return Ok(());
             }
@@ -299,6 +316,10 @@ impl<'a> SkiaDevice<'a> {
         stroke_pixmap.stroke_path(&path, &paint, &stroke, transform, None);
 
         let stroke_mask = Mask::from_pixmap(stroke_pixmap.as_ref(), MaskType::Alpha);
+        // A real stroke clip intersected with the empty region stays empty.
+        if self.current_state().clip_empty {
+            return Ok(());
+        }
         self.current_state_mut().clip_mask = match self.current_state().clip_mask.as_ref() {
             Some(existing) => {
                 if existing.width() == stroke_mask.width()

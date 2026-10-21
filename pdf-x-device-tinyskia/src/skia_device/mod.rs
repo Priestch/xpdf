@@ -596,6 +596,12 @@ fn decode_be_cids(text_bytes: &[u8]) -> Vec<u16> {
 struct SkiaGraphicsState {
     transform: Transform,
     clip_mask: Option<Mask>,
+    /// Set when a degenerate path clipped to the EMPTY region (pdf.js bug
+    /// 1791583 `m W n`). Drawing under an empty clip is skipped outright —
+    /// installing a full all-zero Mask instead makes get_clip_mask() clone
+    /// and pixel-min it on every subsequent draw call, which is quadratic
+    /// on stroke-heavy pages (thousands of degenerate clips × 100k+ pixels).
+    clip_empty: bool,
     blend_mode: BlendMode,
     soft_mask: Option<Mask>,
     opacity: f32,
@@ -613,6 +619,7 @@ impl Default for SkiaGraphicsState {
         SkiaGraphicsState {
             transform: Transform::identity(),
             clip_mask: None,
+            clip_empty: false,
             blend_mode: BlendMode::Normal,
             soft_mask: None,
             opacity: 1.0,
