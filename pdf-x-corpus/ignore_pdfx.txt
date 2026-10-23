@@ -33,4 +33,5 @@ pdfjs/issue19484_2
 pdfjs/issue7303
 pdfjs/issue9105
 pdfjs/issue9418
+pdfjs/issue9462
 pdfjs/protectip

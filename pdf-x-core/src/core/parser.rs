@@ -512,9 +512,14 @@ impl Parser {
         loop {
             match self.lexer.get_stream_byte() {
                 Ok(0x0D) => {
-                    // CR - check if next is LF
-                    if let Ok(0x0A) = self.lexer.get_stream_byte() {
-                        // CR+LF consumed
+                    // CR — the first get_stream_byte already advanced
+                    // current_char to the byte AFTER the CR. If that byte is
+                    // LF (CRLF ending) consume it; otherwise it is the first
+                    // DATA byte and must be kept (CR-only endings like
+                    // `stream\r\xff\xd8`, pdfbox/2555 — consuming it made
+                    // the JPEGs start at 0xD8 and fail to decode).
+                    if self.lexer.current_char_is(0x0A) {
+                        self.lexer.get_stream_byte()?; // consume the LF
                     }
                     // Either way, we're done
                     break;

@@ -224,6 +224,18 @@ variance. Not a pdf-x defect. Also un-ignored pdfbox/2163: its >5 min
 pathological render self-healed with the EI/Indexed repairs — 0.09s,
 7.1% vs mutool, 476/476.)
 
+(Fixed 2026-10-21: **CR-only stream EOL ate the first data byte** —
+parse_stream's skip-to-next-line consumed a byte to test for a
+following LF, so `stream\r\xff\xd8` (CR-only EOL, indirect /Length —
+pdfbox/2555, pdfjs/issue3903) lost its first byte: JPEGs started at
+0xD8 and failed to decode, whole pages rendered white. The CR branch
+now checks current_char (already advanced past the CR) instead of
+consuming/peeking beyond it. First attempt used peek_char — which
+looks PAST current_char — regressing 65 CRLF documents (0031730 went
+white); caught by the full-corpus gate, corrected, both EOL shapes
+covered by unit tests. 2555 100% → 1.3% vs mutool, issue3903 16.8% →
+0.03% vs hayro.)
+
 (Fixed 2026-10-19: **OTTO/CFF fonts under CIDFontType2 used GID=CID**
 — pdfjs/bug1186827 embeds an OpenType/CFF (OTTO sfnt) font via
 /FontFile2 with Type0 /Identity-H; the spec-default identity

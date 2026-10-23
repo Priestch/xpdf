@@ -241,7 +241,12 @@ impl Lexer {
     }
 
     /// Peeks at the next character without consuming it.
-    fn peek_char(&mut self) -> PDFResult<i32> {
+    /// Whether the current (lookahead) character equals `expected`.
+    pub fn current_char_is(&self, expected: u8) -> bool {
+        self.current_char == expected as i32
+    }
+
+    pub fn peek_char(&mut self) -> PDFResult<i32> {
         match self.stream.peek_byte() {
             Ok(byte) => Ok(byte as i32),
             Err(PDFError::UnexpectedEndOfStream) => Ok(-1),
@@ -1687,5 +1692,47 @@ mod ei_validation_tests {
         assert!(!inline_image_ei_leads_to_known_command(
             b"\n\x89\x50\x4e\x47"
         ));
+    }
+}
+
+#[cfg(test)]
+mod stream_eol_tests {
+    use super::*;
+    use crate::core::base_stream::BaseStream;
+    use crate::core::stream::Stream;
+
+    /// CR-only EOL after `stream`: the first DATA byte (0xFF) must survive
+    /// the skip-to-next-line (pdfbox/2555's JPEGs start `stream\r\xff\xd8`).
+    #[test]
+    fn cr_only_eol_preserves_first_data_byte() {
+        let data = b"\r\xff\xd8\xffrest".to_vec();
+        let stream = Box::new(Stream::from_bytes(data)) as Box<dyn BaseStream>;
+        let mut lexer = Lexer::new(stream).unwrap();
+        // Simulate "positioned right after the stream keyword": current_char
+        // holds the CR. Consume it like parse_stream does, then check that
+        // current_char is the FIRST data byte (not consumed).
+        let cr = lexer.get_stream_byte().unwrap();
+        assert_eq!(cr, 0x0D);
+        // The CR-branch: current_char_is(LF) must be false (it's 0xFF), and
+        // nothing else may have consumed it.
+        assert!(!lexer.current_char_is(0x0A));
+        assert!(lexer.current_char_is(0xFF));
+        let first = lexer.get_stream_byte().unwrap();
+        assert_eq!(first, 0xFF, "first data byte must be 0xFF, not eaten");
+    }
+
+    /// CRLF EOL: the LF must be consumed so data starts cleanly.
+    #[test]
+    fn crlf_eol_consumes_both() {
+        let data = b"\r\n\xff\xd8rest".to_vec();
+        let stream = Box::new(Stream::from_bytes(data)) as Box<dyn BaseStream>;
+        let mut lexer = Lexer::new(stream).unwrap();
+        let cr = lexer.get_stream_byte().unwrap();
+        assert_eq!(cr, 0x0D);
+        assert!(lexer.current_char_is(0x0A), "current_char should be the LF");
+        let lf = lexer.get_stream_byte().unwrap();
+        assert_eq!(lf, 0x0A);
+        let first = lexer.get_stream_byte().unwrap();
+        assert_eq!(first, 0xFF, "data starts after CRLF");
     }
 }
