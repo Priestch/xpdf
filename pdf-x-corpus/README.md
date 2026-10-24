@@ -224,6 +224,18 @@ variance. Not a pdf-x defect. Also un-ignored pdfbox/2163: its >5 min
 pathological render self-healed with the EI/Indexed repairs — 0.09s,
 7.1% vs mutool, 476/476.)
 
+(Fixed 2026-10-24: **Lab-PCS ICC profiles mis-transformed** —
+pdfbox/5778's Separation tint emits Lab-scale components (L∈[0,100],
+a/b per Range) through an ICCBased alternate whose profile is an ADBE
+Lab PCS. Two stacked defects: moxcms "successfully" transforms it
+expecting 0-1 normalized inputs (saturated cyan), and even bypassing
+moxcms, color_from_components' ICCBased arm had no /Alternate fallback
+(Lab(100,0,0) read as RGB → red). Lab-PCS profiles (signature
+"Lab " at profile bytes 16-20) now route to the profile's /Alternate
+whose pdf.js-ported Lab conversion takes the native scale. 5778
+99.94% → 12.87%, 5464 p2 99.99% → 11.76% vs mutool; residual is
+partial a/b chroma loss in gradients.)
+
 (Fixed 2026-10-21: **CR-only stream EOL ate the first data byte** —
 parse_stream's skip-to-next-line consumed a byte to test for a
 following LF, so `stream\r\xff\xd8` (CR-only EOL, indirect /Length —

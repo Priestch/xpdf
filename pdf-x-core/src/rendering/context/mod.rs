@@ -1843,6 +1843,28 @@ pub(super) fn color_from_components(
             }
             Some(PDFObject::Name(name)) if name == "ICCBased" && arr.len() >= 2 => {
                 let profile = resolve_object_clone(arr[1].as_ref().clone(), resolver)?;
+                // Lab-PCS profiles: the raw fallback inside
+                // color_from_icc_components would misread Lab-scale
+                // components (L∈[0,100]) as RGB — route to the profile's
+                // /Alternate, whose Lab conversion takes the native scale
+                // (pdfbox/5778's Separation tint).
+                if let PDFObject::Stream { dict, data } = &profile {
+                    let is_lab_pcs = dict
+                        .get("Filter")
+                        .and_then(|f| crate::core::decode::apply_filters(data, f).ok())
+                        .or_else(|| Some(data.clone()))
+                        .is_some_and(|d| d.len() >= 20 && &d[16..20] == b"Lab ");
+                    if is_lab_pcs {
+                        if let Some(alternate) = dict
+                            .get("Alternate")
+                            .and_then(|alt| resolve_object_clone(alt.clone(), resolver))
+                        {
+                            let lab_args: Vec<PDFObject> =
+                                components.iter().map(|v| PDFObject::Number(*v)).collect();
+                            return color_from_color_space(&alternate, &lab_args, resolver);
+                        }
+                    }
+                }
                 color_from_icc_components(&profile, components)
             }
             _ => None,
@@ -1969,6 +1991,15 @@ pub(super) fn color_from_icc_components_with_profile(
         .get("Filter")
         .and_then(|filter| crate::core::decode::apply_filters(data, filter).ok())
         .unwrap_or_else(|| data.clone());
+
+    // Lab PCS profiles: the moxcms transform expects normalized device
+    // inputs, but PDF Lab components arrive as L∈[0,100], a/b∈Range
+    // (pdfbox/5778's Separation tint emits exactly that scale). Returning
+    // None here falls through to the profile's /Alternate — a /Lab space
+    // whose pdf.js-ported conversion takes the native scale.
+    if profile_data.len() >= 20 && &profile_data[16..20] == b"Lab " {
+        return None;
+    }
 
     if n == 3 && is_srgb_icc_profile(&profile_data) {
         return Some(Color::RGB(
