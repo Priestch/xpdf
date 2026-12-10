@@ -258,6 +258,30 @@ the cmap-based TrueType route): StoredFont flags OTTO data and
 uses_raw_cid_codes then yields to cmap lookups. 17.3% → 12.7% vs
 hayro / 17.2% → 10.0% vs mutool; residue is glyph-AA on a tiny page.)
 
+(Fixed 2026-12-09: **V=2 unsigned /P bit pattern broke key derivation —
+corpus/0000325** — the /Encrypt /P field is a signed 32-bit int, but this
+producer writes the raw bit pattern as an unsigned decimal
+(`/P 4294966260` = 0xFFFF_FBF4 = -1036). pdf.js survives via JS ToInt32
+bit-ops; Rust's float→int `as` SATURATES (`4294966260.0 as i32` =
+i32::MAX), so the derived key was wrong, `derive_encryption_key_with_
+file_id` returned false, and setup_encryption silently installed NO
+decryptor — the whole file opened as ciphertext (Flate errors swallowed,
+empty text). Fixed by casting through i64 (wrap) so both encodings land
+on the same bits; corpus-wide scan says 0000325 is the only unsigned-P
+file. 0000325 un-ignored: renders fully (lab-report COA page), data
+layer PASSes the playa+pikepdf operator audit.)
+
+(Fixed 2026-12-09: **`{`/`}` lexed as zero-progress empty commands —
+evaluator hang** — pdf-x's lexer dispatch had no arm for the brace
+delimiters, so they fell into get_command whose loop exits immediately
+on special chars: an empty `Command("")` returned WITHOUT consuming the
+byte, and any read loop spun forever at the same position (0000325's
+undecrypted-ciphertext stream hit this; `pdf-inspect operators` hung at
+100% CPU, flat RSS). pdf.js's getObj has consuming arms for `{`/`}`
+(parser.js) and its `)` arm cites issue8061 for exactly this hang
+class. Fixed likewise + a generalized progress guarantee in
+get_command (empty buffer at a special char → consume it). Garbage
+4 KiB input now parses to EOF in 74 objects; unit tests cover both.)
 (Fixed 2026-12-09: **`{`/`}` lexed as zero-progress empty commands —
 evaluator hang** — pdf-x's lexer dispatch had no arm for the brace
 delimiters, so they fell into get_command whose loop exits immediately

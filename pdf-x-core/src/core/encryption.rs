@@ -152,15 +152,19 @@ impl EncryptDict {
                 .as_string_or_hex()
                 .ok_or_else(|| PDFError::parse_error("U must be a (hex) string", None))?;
 
-            // /P is a signed 32-bit integer (commonly negative, e.g. -4). The dictionary
-            // stores it as a float, so cast through i32 first: `-4.0_f64 as u32` saturates
-            // to 0 (Rust's float→uint rule), which would silently break key derivation.
+            // /P is a signed 32-bit integer (commonly negative, e.g. -4), but
+            // some producers write the raw bit pattern as an unsigned decimal
+            // (corpus 0000325.pdf has `/P 4294966260` = 0xFFFF_FBF4 = -1036).
+            // pdf.js relies on JS's ToInt32 bit-ops to get the right bytes;
+            // Rust's float→int `as` SATURATES (4294966260.0 as i32 = i32::MAX),
+            // which silently breaks key derivation. Cast through i64 (wrap)
+            // so both encodings land on the same bit pattern.
             let p = dict
                 .get("P")
                 .ok_or_else(|| PDFError::parse_error("Missing P in Encrypt dict", None))?
                 .as_number()
                 .ok_or_else(|| PDFError::parse_error("P must be a number", None))?
-                as i32 as u32;
+                as i64 as u32;
 
             let oe = dict
                 .get("OE")
@@ -765,6 +769,31 @@ fn decode_user_password(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `/P` may be written as a negative decimal (per spec) or as its raw
+    /// unsigned bit pattern (corpus 0000325.pdf writes `/P 4294966260`).
+    /// Both must land on the same u32 bits: a saturating float→i32 cast
+    /// turned the unsigned form into i32::MAX and broke key derivation
+    /// (V=2 documents then silently opened without a decryptor).
+    #[test]
+    fn encrypt_p_unsigned_bit_pattern() {
+        use std::collections::HashMap;
+        let mk = |p: f64| {
+            let mut dict = HashMap::new();
+            dict.insert(
+                "Filter".to_string(),
+                PDFObject::Name("Standard".to_string()),
+            );
+            dict.insert("V".to_string(), PDFObject::Number(2.0));
+            dict.insert("R".to_string(), PDFObject::Number(3.0));
+            dict.insert("O".to_string(), PDFObject::String(vec![0u8; 32]));
+            dict.insert("U".to_string(), PDFObject::String(vec![0u8; 32]));
+            dict.insert("P".to_string(), PDFObject::Number(p));
+            EncryptDict::from_object(&PDFObject::Dictionary(dict)).expect("EncryptDict builds")
+        };
+        assert_eq!(mk(-1036.0).permissions.raw_value, 0xFFFF_FBF4);
+        assert_eq!(mk(4294966260.0).permissions.raw_value, 0xFFFF_FBF4);
+    }
 
     #[test]
     fn test_permissions_from_p_value() {
