@@ -20,7 +20,8 @@ pdf-x-core = { path = "../pdf-x-core", features = ["jpeg-decoding"] }
 serde_json.workspace = true
 
 [features]
-default = ["jpeg-decoding"]
+default = ["jpeg-decoding", "crypto"]
 jpeg-decoding = ["pdf-x-core/jpeg-decoding"]
 png-decoding = ["pdf-x-core/png-decoding"]
 advanced-image-formats = ["pdf-x-core/advanced-image-formats"]
+crypto = ["pdf-x-core/crypto"]
