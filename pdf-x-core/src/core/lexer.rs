@@ -402,6 +402,21 @@ impl Lexer {
                 Ok(Token::Command(")".to_string()))
             }
 
+            // Brace punctuation: consume and emit as a command. Every
+            // delimiter needs a consuming arm here — one that doesn't
+            // consume makes get_command return an empty Command("") with
+            // zero progress, hanging any read loop (pdf.js had the same
+            // bug for ')' and fixed it in issue8061.pdf; `{`/`}` are the
+            // pdf.js parser.js getObj arms we missed).
+            0x7B => {
+                self.next_char()?;
+                Ok(Token::Command("{".to_string()))
+            }
+            0x7D => {
+                self.next_char()?;
+                Ok(Token::Command("}".to_string()))
+            }
+
             // Everything else is a command/keyword
             _ => self.get_command(),
         }
@@ -803,6 +818,15 @@ impl Lexer {
             }
 
             ch = self.next_char()?;
+        }
+
+        // Progress guarantee (pdf.js issue8061 lesson, generalized): if we
+        // got here with an empty buffer, the current char is special yet has
+        // no consuming arm in get_object's dispatch. Consume it so callers
+        // looping on get_object cannot hang on the same byte forever.
+        if self.cmd_buf.is_empty() && ch >= 0 {
+            self.next_char()?;
+            return Ok(Token::Command(String::new()));
         }
 
         if self.cmd_buf == "ID" {

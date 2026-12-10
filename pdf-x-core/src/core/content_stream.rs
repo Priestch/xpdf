@@ -1624,6 +1624,39 @@ mod tests {
         ContentStreamEvaluator::new(parser)
     }
 
+    /// Garbage bytes (e.g. an undecrypted RC4 content stream) must not spin
+    /// the read loop: read_operation must keep consuming input and hit EOF.
+    /// Reproduces the corpus 0000325.pdf hang — ciphertext reached the
+    /// evaluator, whose lexer had no consuming arm for `}` and returned an
+    /// empty Command("") forever at the same position.
+    #[test]
+    fn test_garbage_bytes_do_not_spin() {
+        let data: Vec<u8> = (0..4096u32).map(|i| (i * 71 + 13) as u8).collect();
+        let stream = Box::new(Stream::from_bytes(data));
+        let lexer = Lexer::new(stream).unwrap();
+        let parser = Parser::new(lexer).unwrap();
+        let mut evaluator = ContentStreamEvaluator::new(parser);
+        let mut ops = 0usize;
+        while let Ok(Some(_)) = evaluator.read_operation() {
+            ops += 1;
+            assert!(ops < 10_000, "evaluator is spinning: {ops} ops from 4 KiB");
+        }
+    }
+
+    /// `{` and `}` are PDF delimiters but not operators: they must lex as
+    /// (unknown, skipped) command tokens that CONSUME their byte, not empty
+    /// zero-progress tokens. pdf.js parser.js getObj has explicit consuming
+    /// arms for both; the ')' arm there cites issue8061 for the hang class.
+    #[test]
+    fn test_braces_lex_as_consumed_unknown_commands() {
+        let mut evaluator = create_evaluator("1 2 m { q } 5 6 m S");
+        let mut ops = Vec::new();
+        while let Ok(Some(op)) = evaluator.read_operation() {
+            ops.push(op.op.to_command().to_string());
+        }
+        assert_eq!(ops, ["m", "q", "m", "S"]);
+    }
+
     #[test]
     fn test_opcode_from_command() {
         assert_eq!(OpCode::from_command("m").unwrap(), OpCode::MoveTo);

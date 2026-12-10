@@ -258,6 +258,17 @@ the cmap-based TrueType route): StoredFont flags OTTO data and
 uses_raw_cid_codes then yields to cmap lookups. 17.3% → 12.7% vs
 hayro / 17.2% → 10.0% vs mutool; residue is glyph-AA on a tiny page.)
 
+(Fixed 2026-12-09: **`{`/`}` lexed as zero-progress empty commands —
+evaluator hang** — pdf-x's lexer dispatch had no arm for the brace
+delimiters, so they fell into get_command whose loop exits immediately
+on special chars: an empty `Command("")` returned WITHOUT consuming the
+byte, and any read loop spun forever at the same position (0000325's
+undecrypted-ciphertext stream hit this; `pdf-inspect operators` hung at
+100% CPU, flat RSS). pdf.js's getObj has consuming arms for `{`/`}`
+(parser.js) and its `)` arm cites issue8061 for exactly this hang
+class. Fixed likewise + a generalized progress guarantee in
+get_command (empty buffer at a special char → consume it). Garbage
+4 KiB input now parses to EOF in 74 objects; unit tests cover both.)
 (Fixed 2026-10-18: **inline-image EI scanner truncated binary
 images** — two stacked defects, both fixed per pdf.js
 `Parser.findDefaultInlineStreamEnd` (issue11124): (1) a pdf-x-invented
