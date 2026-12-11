@@ -458,6 +458,29 @@ vs PDFium 23.21%→5.81%, worst tile 100%→75.4%. Golden regenerated in
 the same commit (`REPLACE=1`); full corpus gate on the new code:
 1229/1230 with only 4228 differing, green after regen.)
 
+(Fixed 2026-12-11 (perf): **the seven 40s extraction timeouts —
+0344421/0411272/0938098/4559/4915/issue4648/issue15492 — were pure
+per-byte bookkeeping, not data pathology**. gdb sampling on issue4648
+(28MB) showed every stream-data byte passing through
+`FileChunkedStream::get_byte`'s full ceremony: a locking `length()`,
+three manager mutex acquisitions, two SipHash lookups (`has_chunk`,
+`get_byte_from_cache`), and an O(cache) `mark_chunk_accessed` retain —
+about a microsecond of overhead per byte, ~30s for 28MB of stream
+copies that produced nothing but "(No text on this page)" x31. The
+memory path indexes a slice, which is why the corpus gate (memory
+opens) never saw the class. Fix (pdf.js ChunkedStream shape): chunks
+are stored as `Arc<Vec<u8>>` in the manager and the stream pins the
+chunk covering `pos`, serving bytes lock-free while the position
+stays in range and re-pinning on chunk transition — LRU accounting
+once per 64KB instead of once per byte; eviction drops the cache
+entry, never the pinned data (chunk bytes are immutable). After:
+issue4648 30.0s→3.3s (extracted text byte-identical), 0344421→7.0s,
+0411272→2.1s, 0938098→21.9s (residual = genuine Flate decompression
+in a debug build), 4559→4.9s, 4915→4.1s, issue15492→1.7s. Regression
+test `get_byte_sequential_matches_range_across_chunk_boundaries`
+(sequential reads across three boundaries, EOF error, stale-pin jump
+re-resolution) in `pdf-x-source-file`.)
+
 (Fixed 2026-12-09: **V=2 unsigned /P bit pattern broke key derivation —
 corpus/0000325** — the /Encrypt /P field is a signed 32-bit int, but this
 producer writes the raw bit pattern as an unsigned decimal

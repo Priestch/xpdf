@@ -49,6 +49,21 @@ pub struct FileChunkedStream {
     chunk_size: usize,
     /// Cached total file length (immutable, no need to lock manager)
     total_length: usize,
+    /// The chunk the current read position falls in, pinned as an `Arc`
+    /// (pdf.js `ChunkedStream` serves `getByte` from its block buffer the
+    /// same way). Serves the per-byte fast path without locking the manager;
+    /// staying valid across LRU eviction is fine because chunk data is
+    /// immutable once loaded.
+    pinned: Option<PinnedChunk>,
+}
+
+/// A manager-cached chunk pinned for sequential byte reads.
+struct PinnedChunk {
+    /// Absolute file offset of the chunk's first byte.
+    start: usize,
+    /// One past the chunk's last byte (`start + data.len()`).
+    end: usize,
+    data: Arc<Vec<u8>>,
 }
 
 impl ChunkLoader for FileChunkedStream {
@@ -118,6 +133,7 @@ impl FileChunkedStream {
             start: 0,
             chunk_size: cached_chunk_size,
             total_length: cached_length,
+            pinned: None,
         })
     }
 
@@ -139,6 +155,7 @@ impl FileChunkedStream {
             start: 0,
             chunk_size,
             total_length,
+            pinned: None,
         }
     }
 
@@ -252,18 +269,41 @@ impl BaseStream for FileChunkedStream {
     }
 
     fn get_byte(&mut self) -> PDFResult<u8> {
-        if self.pos >= self.length() {
+        // Fast path: the pinned chunk still covers `pos` — index straight into
+        // it. Without this, every single byte of a stream read pays three
+        // manager locks, a pair of SipHash lookups and an O(cache) LRU
+        // `retain` (issue4648: 28MB of stream data ≈ 30s of pure overhead).
+        if let Some(p) = &self.pinned {
+            if p.start <= self.pos && self.pos < p.end {
+                let byte = p.data[self.pos - p.start];
+                self.pos += 1;
+                return Ok(byte);
+            }
+        }
+
+        // `total_length` is the same immutable value `length()` re-locks the
+        // manager for; consult the copy instead of paying that per call.
+        if self.pos >= self.total_length {
             return Err(PDFError::UnexpectedEndOfStream);
         }
 
-        let manager = lock_manager(&self.manager)?;
-        let chunk_num = manager.get_chunk_number(self.pos);
-        drop(manager);
-
+        let chunk_num = self.pos / self.chunk_size;
         self.ensure_chunk_loaded(chunk_num)?;
 
+        // Pin the freshly loaded chunk so subsequent bytes take the fast path.
         let manager = lock_manager(&self.manager)?;
-        let byte = manager.get_byte_from_cache(self.pos)?;
+        let data = manager.get_chunk_shared(chunk_num).ok_or_else(|| {
+            let chunk_start = chunk_num * self.chunk_size;
+            let chunk_end = std::cmp::min(chunk_start + self.chunk_size, self.total_length);
+            PDFError::DataMissing {
+                position: chunk_start,
+                length: chunk_end - chunk_start,
+            }
+        })?;
+        let start = chunk_num * self.chunk_size;
+        let end = start + data.len();
+        let byte = data[self.pos - start];
+        self.pinned = Some(PinnedChunk { start, end, data });
         drop(manager);
 
         self.pos += 1;
@@ -503,6 +543,36 @@ mod tests {
         assert_eq!(bytes.len(), 10);
         assert_eq!(bytes, vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
         assert_eq!(stream.pos(), 10);
+    }
+
+    /// Sequential `get_byte` reads (the pinned-chunk fast path) must return
+    /// exactly the same bytes as a bulk `get_byte_range`, across chunk
+    /// boundaries and after a position jump that straddles the pinned chunk.
+    /// issue4648 regression: the pre-fast-path code cost ~3 manager locks,
+    /// two SipHash lookups and an O(cache) LRU retain per byte, turning 28MB
+    /// of stream reads into 30s of pure overhead.
+    #[test]
+    fn get_byte_sequential_matches_range_across_chunk_boundaries() {
+        let temp_file = create_test_file(200_000); // 4 chunks at 64KB
+        let mut stream = FileChunkedStream::open(temp_file.path(), Some(65536), Some(2)).unwrap();
+
+        // Sequential read across three chunk boundaries via get_byte alone.
+        let mut sequential = Vec::with_capacity(200_000);
+        for _ in 0..200_000 {
+            sequential.push(stream.get_byte().unwrap());
+        }
+        assert!(
+            stream.get_byte().is_err(),
+            "reading past the end must fail, not wrap"
+        );
+        let expected: Vec<u8> = (0..200_000).map(|i| (i % 256) as u8).collect();
+        assert_eq!(sequential, expected);
+
+        // Jump back into an already-pinned-away region: the range check must
+        // fall out of the stale pin and re-resolve the (evicted) chunk.
+        stream.set_pos(3).unwrap();
+        assert_eq!(stream.get_byte().unwrap(), 3);
+        assert_eq!(stream.get_byte().unwrap(), 4);
     }
 
     #[test]

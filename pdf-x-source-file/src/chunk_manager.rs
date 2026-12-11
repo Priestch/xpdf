@@ -1,5 +1,6 @@
 use pdf_x_core::core::error::{PDFError, PDFResult};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 /// Default chunk size: 64KB (same as PDF.js)
 pub const DEFAULT_CHUNK_SIZE: usize = 65536;
@@ -60,8 +61,11 @@ pub struct ChunkManager {
     num_chunks: usize,
 
     /// Cache of loaded chunks (chunk_number -> data)
-    /// This is an LRU cache for memory efficiency
-    chunk_cache: HashMap<usize, Vec<u8>>,
+    /// This is an LRU cache for memory efficiency.
+    /// Chunks are `Arc`ed so a stream can pin the chunk it is currently
+    /// reading through and serve bytes without re-locking the manager —
+    /// eviction then only drops the cache entry, never the data.
+    chunk_cache: HashMap<usize, Arc<Vec<u8>>>,
 
     /// Set of all chunks that have been loaded at some point
     /// (analogous to _loadedChunks in PDF.js)
@@ -144,7 +148,7 @@ impl ChunkManager {
         if self.chunk_cache.contains_key(&chunk_num) {
             self.lru_queue.retain(|&x| x != chunk_num);
             self.lru_queue.push_back(chunk_num);
-            self.chunk_cache.insert(chunk_num, chunk);
+            self.chunk_cache.insert(chunk_num, Arc::new(chunk));
             return Ok(());
         }
 
@@ -156,7 +160,7 @@ impl ChunkManager {
         }
 
         // Add to cache
-        self.chunk_cache.insert(chunk_num, chunk);
+        self.chunk_cache.insert(chunk_num, Arc::new(chunk));
         self.lru_queue.push_back(chunk_num);
 
         Ok(())
@@ -210,7 +214,15 @@ impl ChunkManager {
     /// Returns None if the chunk is not currently in the cache
     /// (it may have been loaded but evicted).
     pub fn get_chunk(&self, chunk_num: usize) -> Option<&Vec<u8>> {
-        self.chunk_cache.get(&chunk_num)
+        self.chunk_cache.get(&chunk_num).map(|arc| arc.as_ref())
+    }
+
+    /// Clones a cached chunk out as an `Arc` (cheap refcount bump).
+    ///
+    /// Used by streams to pin the chunk they are currently reading through,
+    /// so byte access needs no manager lock and survives LRU eviction.
+    pub fn get_chunk_shared(&self, chunk_num: usize) -> Option<Arc<Vec<u8>>> {
+        self.chunk_cache.get(&chunk_num).map(Arc::clone)
     }
 
     /// Gets a byte from the cache (chunk must be in cache).
