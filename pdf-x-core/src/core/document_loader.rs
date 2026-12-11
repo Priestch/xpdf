@@ -154,20 +154,42 @@ where
                 .map(|rel| self.recovery_start + rel + 1); // +1: skip '\n'
             let mut ok = false;
             if let Some(offset) = recovered {
-                ok = xref.parse(offset).is_ok();
+                // A DataMissing here means the section walked past loaded
+                // chunks: satisfy it through the source (sync shells) or hand
+                // the range to the shell and re-step (async).
+                ok = match xref.parse(offset) {
+                    Ok(()) => true,
+                    Err(PDFError::DataMissing { position, length }) => {
+                        if xref.ensure_range(position as u64, length).is_ok()
+                            && xref.parse(offset).is_ok()
+                        {
+                            true
+                        } else {
+                            return Ok(OpenProgress::Need(Need::range(position as u64, length)));
+                        }
+                    }
+                    Err(_) => false,
+                };
             }
             if !ok {
                 // Same terminal error the buffered path reported, so converging
                 // `PDFDocument::open` onto this loader (D step 2) changes no
-                // observable failure text.
-                xref.recover_by_scan().map_err(|_| {
-                    PDFError::Generic(format!(
-                        "Failed to parse xref{} and full-file recovery scan failed",
-                        self.startxref
-                            .map(|s| format!(" at startxref offset {s}"))
-                            .unwrap_or_default()
-                    ))
-                })?;
+                // observable failure text. A DataMissing from the windowed scan
+                // is a range request, not a failure.
+                match xref.recover_by_scan() {
+                    Ok(()) => {}
+                    Err(PDFError::DataMissing { position, length }) => {
+                        return Ok(OpenProgress::Need(Need::range(position as u64, length)));
+                    }
+                    Err(_) => {
+                        return Err(PDFError::Generic(format!(
+                            "Failed to parse xref{} and full-file recovery scan failed",
+                            self.startxref
+                                .map(|s| format!(" at startxref offset {s}"))
+                                .unwrap_or_default()
+                        )));
+                    }
+                }
             }
         }
 

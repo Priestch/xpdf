@@ -199,7 +199,7 @@ impl XRef {
             // Parse one xref section at `pos`. The root section (== start_pos) is mandatory;
             // a /Prev-chained section that fails is skipped so a malformed older xref doesn't
             // sink the whole document (the root section already covers current objects).
-            let trailer = match self.parse_one_xref_section(pos) {
+            let trailer = match self.parse_section_ensuring(pos) {
                 Ok(t) => t,
                 Err(e) => {
                     if pos == start_pos {
@@ -252,7 +252,7 @@ impl XRef {
                     let pos = *xrefstm_pos as usize;
                     if parsed_positions.insert(pos) {
                         // Best-effort: parse the stream section, tolerate failure.
-                        if let Err(e) = self.parse_one_xref_section(pos) {
+                        if let Err(e) = self.parse_section_ensuring(pos) {
                             eprintln!(
                                 "Warning: skipping malformed /XRefStm section at offset {pos}: {e}"
                             );
@@ -276,12 +276,15 @@ impl XRef {
     /// object's offset, pulls compressed entries from any `/Type /XRef` streams it
     /// encounters, and selects a trailer whose `/Root → /Pages → /Count` validates.
     ///
-    /// **Progressive-loading exception:** this reads the whole file
-    /// (`stream.get_byte_range(0, length)`) — the documented last-resort recovery path,
-    /// exactly as pdf.js does (`stream.getBytes()`). The normal path never calls this.
+    /// **Progressive-loading exception:** this scans the whole file (pdf.js's
+    /// `stream.getBytes()` equivalent — pdf.js buffers the entire file, so its
+    /// single full read always works). Ours reads through
+    /// [`read_all_windowed`] so chunked sources can serve it: one
+    /// `get_byte_range(0, length)` fails with `DataMissing` for any range wider
+    /// than the source's chunk cache. The normal path never calls this.
     pub(crate) fn recover_by_scan(&mut self) -> PDFResult<()> {
         let length = self.source.length();
-        let buf = self.source.get_byte_range(0, length)?;
+        let buf = read_all_windowed(self.source.as_mut(), length)?;
         let buf = buf.as_slice();
         let length = buf.len();
 
@@ -618,6 +621,27 @@ impl XRef {
     ///
     /// Returns the section's trailer dictionary on success. Extracted from `parse()` so the
     /// caller can tolerate failures on `/Prev`-chained sections.
+    /// `parse_one_xref_section` with one progressive-source accommodation:
+    /// a `DataMissing` out of the section parse is retried once after
+    /// `ensure_range` on the reported span. The buffered path is always
+    /// resident and never takes this branch; a source that cannot load
+    /// synchronously (async shell) gets the original `DataMissing` back so
+    /// the drive boundary turns it into a `Need`. Without this, a /Prev or
+    /// /XRefStm section whose chunks are not yet loaded would be skipped as
+    /// "malformed" on progressive opens while parsing fine in memory.
+    fn parse_section_ensuring(&mut self, pos: usize) -> PDFResult<PDFObject> {
+        match self.parse_one_xref_section(pos) {
+            Err(PDFError::DataMissing { position, length }) => {
+                if self.source.ensure_range(position, length).is_ok() {
+                    self.parse_one_xref_section(pos)
+                } else {
+                    Err(PDFError::DataMissing { position, length })
+                }
+            }
+            other => other,
+        }
+    }
+
     fn parse_one_xref_section(&mut self, pos: usize) -> PDFResult<PDFObject> {
         // Out-of-range section offsets (e.g. a startxref past EOF) must fail cleanly,
         // not underflow. The old cursor-set here rejected them via InvalidPosition;
@@ -2448,6 +2472,61 @@ mod tests {
 // Recovery-scan byte helpers (used by `XRef::recover_by_scan`). Hand-rolled to
 // avoid pulling in a `regex` dependency; mirrors pdf.js's `indexObjects` scan.
 // ---------------------------------------------------------------------------
+
+/// Read `[0, length)` into one contiguous buffer, in windows a progressive
+/// source can actually serve.
+///
+/// A chunked source keeps only an LRU window of loaded chunks, so a single
+/// `get_byte_range(0, length)` fails with `DataMissing` for any range wider
+/// than the cache — and loading the whole range first does not help, because
+/// the LRU evicts the head while the tail loads. (The buffered path never
+/// sees this: its stream is fully resident, which is the situation pdf.js's
+/// full-file recovery scan assumes.) Read in windows instead: serve each one
+/// through the source's own `ensure_range`, halving when the source cannot
+/// hold the whole window (tight cache configs) down to a floor that fits any
+/// sane chunking.
+///
+/// A `DataMissing` returned to the caller means the source could not load
+/// synchronously (async shell): the drive boundary adapts it to a `Need`.
+fn read_all_windowed(source: &mut dyn DocumentSource, length: usize) -> PDFResult<Vec<u8>> {
+    const INITIAL_WINDOW: usize = 256 * 1024;
+    const MIN_WINDOW: usize = 4 * 1024;
+
+    let mut buf = Vec::with_capacity(length);
+    let mut window = INITIAL_WINDOW;
+    let mut pos = 0usize;
+    while pos < length {
+        let end = (pos + window).min(length);
+        match source.get_byte_range(pos, end) {
+            Ok(bytes) => {
+                buf.extend_from_slice(&bytes);
+                pos = end;
+            }
+            Err(PDFError::DataMissing { .. }) => {
+                if source.ensure_range(pos, end - pos).is_err() {
+                    return Err(PDFError::DataMissing {
+                        position: pos,
+                        length: end - pos,
+                    });
+                }
+                if let Ok(bytes) = source.get_byte_range(pos, end) {
+                    buf.extend_from_slice(&bytes);
+                    pos = end;
+                    continue;
+                }
+                if window <= MIN_WINDOW {
+                    return Err(PDFError::DataMissing {
+                        position: pos,
+                        length: end - pos,
+                    });
+                }
+                window = (window / 2).max(MIN_WINDOW);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(buf)
+}
 
 /// Length of the token starting at `off`: bytes until LF/CR/LT('<'). (pdf.js `readToken`.)
 fn read_token_len(buf: &[u8], mut off: usize) -> usize {

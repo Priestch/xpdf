@@ -389,6 +389,32 @@ byte-identical to its pre-existing golden — the cache is provably
 transparent. `lab_icc.rs` still rebuilds per white point at
 image-batch grain; only worth caching if a hot file shows up.)
 
+(Fixed 2026-12-11 (final): **29 files opened in memory but not
+progressively — `recover_by_scan` demanded the whole file in one
+call**. Found by sweeping all 999 downloads files through the CLI's
+`open_file` path (957 PASS) and diffing against `PDFDocument::open`:
+every progressive-only failure was a bad-startxref file whose recovery
+scan died at `source.get_byte_range(0, length)?` — memory sources are
+always fully resident (which is what pdf.js's full-file `indexObjects`
+scan assumes), but FileChunkedStream answers `DataMissing` for unloaded
+chunks, and its 10-chunk × 64KB LRU means no ensure-then-retry can ever
+serve a whole-file range either (the head evicts while the tail loads).
+The scan buffer is now built by `read_all_windowed` (xref.rs): 256KB
+windows ensured through the source, halved down when the cache cannot
+hold a window. Same family, also fixed: `XRef::parse`'s /Prev and
+/XRefStm sections and the loader's ±1KB `xref`-keyword retry now
+ensure-and-retry on `DataMissing` instead of silently skipping the
+section, and a `DataMissing` reaching the loader surfaces as a `Need`
+(async shells) rather than "recovery scan failed". Regression tests:
+`pdf-x-source-file/tests/progressive_recovery.rs` (bad startxref over
+defaults + over a 2-chunk cache that forces window halving). Post-fix:
+36/42 former failures open both ways; the remaining 6 (0010055,
+0134905, 2347, issue10438, issue9105, issue9418) fail identically in
+memory — the genuine near-miss xref-recovery backlog class. The
+corpus gate never covered any of this because the harness opens with
+the memory path; the dual-path diagnostic lives at
+`pdf-x-source-file/examples/open_paths.rs`.)
+
 (Fixed 2026-12-09: **V=2 unsigned /P bit pattern broke key derivation —
 corpus/0000325** — the /Encrypt /P field is a signed 32-bit int, but this
 producer writes the raw bit pattern as an unsigned decimal
