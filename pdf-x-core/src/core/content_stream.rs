@@ -744,6 +744,32 @@ pub struct ContentStreamEvaluator {
     /// Operands shifted off the front of an over-long argument list, to be
     /// re-used by a later operator that is short on arguments.
     non_processed_args: Vec<PDFObject>,
+
+    /// Whether the last operator seen was a path-construction operator.
+    is_path_op: bool,
+
+    /// Consecutive invalid path-construction operators seen.
+    /// Source: pdf.js src/core/evaluator.js MAX_INVALID_PATH_OPS
+    /// (issue14917.pdf / bug1443140.pdf).
+    num_invalid_path_ops: usize,
+}
+
+/// Whether `op` is a path-construction operator (m/l/c/v/y/h/re/n).
+///
+/// Source: pdf.js src/core/evaluator.js EvaluatorPreprocessor.read
+/// (issue14917.pdf / bug1443140.pdf).
+fn is_path_construction_op(op: OpCode) -> bool {
+    matches!(
+        op,
+        OpCode::MoveTo
+            | OpCode::LineTo
+            | OpCode::CurveTo
+            | OpCode::CurveTo2
+            | OpCode::CurveTo3
+            | OpCode::ClosePath
+            | OpCode::Rectangle
+            | OpCode::EndPath
+    )
 }
 
 /// State for text extraction from content streams.
@@ -834,6 +860,8 @@ impl ContentStreamEvaluator {
             text_state: TextExtractionState::default(),
             fonts: FxHashMap::default(),
             non_processed_args: Vec::new(),
+            is_path_op: false,
+            num_invalid_path_ops: 0,
         }
     }
 
@@ -1329,19 +1357,16 @@ impl ContentStreamEvaluator {
                     }
 
                     // Port of pdf.js EvaluatorPreprocessor.read argument-count
-                    // handling (src/core/evaluator.js): an over-long operand
-                    // list feeds its front entries to `nonProcessedArgs`, a short
-                    // one borrows them back; operators that still have too few
-                    // operands are SKIPPED (pdf.js "Skipping command" warn).
+                    // handling (src/core/evaluator.js, issue14917.pdf /
+                    // bug1443140.pdf): an over-long operand list feeds its front
+                    // entries to `nonProcessedArgs`, a short one borrows them
+                    // back; operators that still have too few operands are
+                    // SKIPPED (pdf.js "Skipping command" warn).
                     //
-                    // Divergence, following hayro: an incomplete path-CONSTRUCTION
-                    // operator (m/l/c/v/y/h/re) ends the stream instead of being
-                    // skipped. pdf.js keeps skipping and errors out only after 10
-                    // consecutive invalid path operators (bug1443140), which fails
-                    // the whole page; hayro aborts the stream on the first one so
-                    // the valid prefix still renders and no random paths are drawn
-                    // from garbage operands
-                    // (hayro-syntax/src/content/mod.rs, TypedIter::next).
+                    // Invalid path-construction operators are also skipped, but
+                    // after MAX_INVALID_PATH_OPS (10) consecutive ones the stream
+                    // ends — pdf.js src/core/evaluator.js
+                    // (issue14917.pdf / bug1443140.pdf).
                     let (num_args, variable_args) = op.arg_spec();
                     if !variable_args {
                         let mut args_len = args.len();
@@ -1361,17 +1386,20 @@ impl ContentStreamEvaluator {
                             }
                         }
                         if args_len < num_args {
-                            if matches!(
-                                op,
-                                OpCode::MoveTo
-                                    | OpCode::LineTo
-                                    | OpCode::CurveTo
-                                    | OpCode::CurveTo2
-                                    | OpCode::CurveTo3
-                                    | OpCode::ClosePath
-                                    | OpCode::Rectangle
-                            ) {
-                                return Ok(None);
+                            if is_path_construction_op(op) {
+                                // pdf.js MAX_INVALID_PATH_OPS: skip invalid path
+                                // ops, but abort after 10 consecutive ones
+                                // (src/core/evaluator.js, issue14917.pdf /
+                                // bug1443140.pdf).
+                                if self.is_path_op {
+                                    self.num_invalid_path_ops += 1;
+                                    if self.num_invalid_path_ops > 10 {
+                                        return Ok(None);
+                                    }
+                                } else {
+                                    self.is_path_op = true;
+                                    self.num_invalid_path_ops = 1;
+                                }
                             }
                             // Too few operands — the command cannot run, skip it.
                             args.clear();
@@ -1379,8 +1407,19 @@ impl ContentStreamEvaluator {
                         }
                     }
 
+                    self.is_path_op = is_path_construction_op(op);
+                    if !self.is_path_op {
+                        self.num_invalid_path_ops = 0;
+                    }
                     return Ok(Some(Operation::new(op, normalize_args(op, args))));
                 }
+                // Null operands are dropped, never accumulated: pdf.js's
+                // preprocessor only pushes non-null objects (evaluator.js
+                // `if (obj !== null)`), so a producer's `TJ null` reaches the
+                // operator as a zero-arg TJ, which the arg-count check then
+                // skips ("Skipping command"). Pushing the Null instead made
+                // TJ's array guard error out (pdfbox/3755).
+                PDFObject::Null => {}
                 // Everything else is an operand
                 _ => {
                     args.push(obj);
@@ -1808,10 +1847,42 @@ mod tests {
     }
 
     #[test]
-    fn test_short_path_op_ends_stream() {
-        // hayro: an incomplete path-construction operator (m/l/c/v/y/h/re)
-        // aborts the stream — no random paths from garbage operands.
+    fn test_short_path_op_is_skipped_not_fatal() {
+        // pdf.js (issue14917.pdf / bug1443140.pdf): an incomplete
+        // path-construction operator is skipped; parsing continues.
         let mut eval = create_evaluator("10 m 20 30 l 40 50 m");
+        let op1 = eval.read_operation().unwrap().unwrap();
+        assert_eq!(op1.op, OpCode::LineTo);
+        assert_eq!(op1.args.len(), 2);
+        let op2 = eval.read_operation().unwrap().unwrap();
+        assert_eq!(op2.op, OpCode::MoveTo);
+        assert_eq!(op2.args.len(), 2);
+        assert!(eval.read_operation().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_skips_incomplete_path_ops_like_bcolor() {
+        // pdf.js issue14917.pdf: a lone operand list with an unknown command
+        // ("bcolor") must not poison the following valid path operators.
+        let mut eval = create_evaluator("bcolor [0] 10 20 m 30 40 l S");
+
+        let op1 = eval.read_operation().unwrap().unwrap();
+        assert_eq!(op1.op, OpCode::MoveTo);
+        assert_eq!(op1.args.len(), 2);
+
+        let op2 = eval.read_operation().unwrap().unwrap();
+        assert_eq!(op2.op, OpCode::LineTo);
+        assert_eq!(op2.args.len(), 2);
+
+        let op3 = eval.read_operation().unwrap().unwrap();
+        assert_eq!(op3.op, OpCode::Stroke);
+    }
+
+    #[test]
+    fn test_aborts_after_10_consecutive_invalid_path_ops() {
+        // pdf.js MAX_INVALID_PATH_OPS = 10 (bug1443140.pdf): after 10+
+        // consecutive invalid path-construction operators the stream ends.
+        let mut eval = create_evaluator("c c c c c c c c c c c c 10 20 m S");
         assert!(eval.read_operation().unwrap().is_none());
     }
 

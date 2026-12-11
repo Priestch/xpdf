@@ -114,6 +114,12 @@ pub struct EncryptDict {
 
     /// File encryption key (derived after password verification)
     pub encryption_key: Option<Vec<u8>>,
+
+    /// Crypt-filter method for streams (`/StmF`, V=4 only); `None` = Identity
+    /// (unencrypted). Source: pdf.js CipherTransformFactory (crypto.js).
+    pub stmf_cfm: Option<EncryptionAlgorithm>,
+    /// Crypt-filter method for strings (`/StrF`, V=4 only); `None` = Identity.
+    pub strf_cfm: Option<EncryptionAlgorithm>,
 }
 
 impl EncryptDict {
@@ -185,6 +191,37 @@ impl EncryptDict {
                 .and_then(|obj| obj.as_number())
                 .map(|n| n as usize / 8);
 
+            // V=4: the cipher comes from the crypt filters (/CF + /StmF, /StrF),
+            // not from V itself — /CFM /V2 means RC4 even under V=4 (pdf.js
+            // `CipherTransformFactory.createCipherTransform`; issue 19484's
+            // files are RC4, not AES). "Identity" or a missing filter means
+            // that class of object is unencrypted.
+            let (stmf_cfm, strf_cfm) = if version == 4 {
+                let filter_method = |sel: &str| -> Option<EncryptionAlgorithm> {
+                    let cf = dict.get("CF")?.as_dictionary()?;
+                    let crypt_filter = cf.get(sel)?.as_dictionary()?;
+                    match crypt_filter.get("CFM")?.as_name()? {
+                        "V2" => Some(EncryptionAlgorithm::RC4),
+                        "AESV2" => Some(EncryptionAlgorithm::AES128),
+                        "AESV3" => Some(EncryptionAlgorithm::AES256),
+                        _ => None, // "None"/unknown — treat as unencrypted
+                    }
+                };
+                let stmf = filter_method(
+                    dict.get("StmF")
+                        .and_then(|v| v.as_name())
+                        .unwrap_or("Identity"),
+                );
+                let strf = filter_method(
+                    dict.get("StrF")
+                        .and_then(|v| v.as_name())
+                        .unwrap_or("Identity"),
+                );
+                (stmf, strf)
+            } else {
+                (None, None)
+            };
+
             Ok(EncryptDict {
                 filter: filter.to_string(),
                 version,
@@ -197,6 +234,8 @@ impl EncryptDict {
                 encrypt_metadata,
                 length,
                 encryption_key: None,
+                stmf_cfm,
+                strf_cfm,
             })
         } else {
             Err(PDFError::parse_error(
@@ -208,11 +247,27 @@ impl EncryptDict {
 
     /// Get the encryption algorithm for this PDF
     pub fn algorithm(&self) -> EncryptionAlgorithm {
-        match (self.version, self.revision) {
-            (1, 2) | (2, 3) => EncryptionAlgorithm::RC4,
-            (4, 4) => EncryptionAlgorithm::AES128,
-            (5, 5) | (5, 6) => EncryptionAlgorithm::AES256,
-            _ => EncryptionAlgorithm::RC4, // Default to RC4 for unknown versions
+        self.cipher_for(true).unwrap_or(EncryptionAlgorithm::RC4)
+    }
+
+    /// The cipher to apply to streams (`is_stream = true`) or strings, per
+    /// the crypt filters for V=4. `None` means Identity — leave as plaintext.
+    ///
+    /// V=5 always uses AES-256 with the file key, even when a producer
+    /// wrongly sets the crypt filter's CFM to AESV2 (pdf.js bug 2046659).
+    /// Source: pdf.js `CipherTransformFactory.createCipherTransform`.
+    fn cipher_for(&self, is_stream: bool) -> Option<EncryptionAlgorithm> {
+        match self.version {
+            1 | 2 => Some(EncryptionAlgorithm::RC4),
+            5 => Some(EncryptionAlgorithm::AES256),
+            4 => {
+                if is_stream {
+                    self.stmf_cfm
+                } else {
+                    self.strf_cfm
+                }
+            }
+            _ => Some(EncryptionAlgorithm::RC4),
         }
     }
 
@@ -436,13 +491,27 @@ impl EncryptDict {
     ///
     /// This implements the object key derivation from the PDF specification.
     /// The key is computed as: MD5(encryption_key + obj_num(3) + gen_num(2) + optional_suffix)
-    fn build_object_key(&self, obj_num: u32, gen_num: u32) -> Vec<u8> {
+    fn build_object_key(&self, obj_num: u32, gen_num: u32, is_aes: bool) -> Vec<u8> {
         use crate::core::crypto::calculate_md5;
 
         let encryption_key = self.get_encryption_key().unwrap(); // Safe: caller should ensure key is derived
 
-        let is_aes = self.algorithm() == EncryptionAlgorithm::AES128
-            || self.algorithm() == EncryptionAlgorithm::AES256;
+        // V=4 files may carry a file key shorter than 16 bytes; Acrobat (and
+        // pdf.js) zero-pad it to 16 before deriving object keys — undocumented
+        // but required to decrypt such files (issue 19484_1/_2: 5/6-byte keys
+        // made every AES-128 object key come out 10/11 bytes). Source: pdf.js
+        // crypto.js CipherTransformFactory, upstream fix 4f25d7f6c.
+        let padded_key;
+        let encryption_key = if self.version == 4 && encryption_key.len() < 16 {
+            let mut k = encryption_key.to_vec();
+            k.resize(16, 0);
+            padded_key = k;
+            &padded_key
+        } else {
+            encryption_key
+        };
+
+        let is_aes = is_aes; // caller decides: sAlt is an AESV2-only suffix
 
         // Build the key data
         let mut key_data =
@@ -471,16 +540,18 @@ impl EncryptDict {
     pub fn decrypt_string(&self, data: &[u8], obj_num: u32, gen_num: u32) -> PDFResult<Vec<u8>> {
         let _ = self.get_encryption_key()?; // Ensure key is derived
 
-        match self.algorithm() {
-            EncryptionAlgorithm::RC4 => {
+        match self.cipher_for(false) {
+            // Identity (/StrF Identity or /CFM /None): string stored as plaintext.
+            None => Ok(data.to_vec()),
+            Some(EncryptionAlgorithm::RC4) => {
                 // Build object-specific key and decrypt with RC4
-                let key = self.build_object_key(obj_num, gen_num);
+                let key = self.build_object_key(obj_num, gen_num, false);
                 let mut cipher = ARC4Cipher::new(&key);
                 Ok(cipher.encrypt_block(data)) // RC4 is symmetric
             }
-            EncryptionAlgorithm::AES128 => {
+            Some(EncryptionAlgorithm::AES128) => {
                 // Build object-specific key and decrypt with AES-128
-                let key = self.build_object_key(obj_num, gen_num);
+                let key = self.build_object_key(obj_num, gen_num, true);
 
                 // Convert Vec<u8> to [u8; 16]
                 if key.len() != 16 {
@@ -495,7 +566,7 @@ impl EncryptDict {
                 // Decrypt with ECB mode (zero IV)
                 Ok(cipher.decrypt_block(data))
             }
-            EncryptionAlgorithm::AES256 => {
+            Some(EncryptionAlgorithm::AES256) => {
                 // AES-256 uses the encryption key directly
                 let key = self.get_encryption_key()?;
 
@@ -523,16 +594,18 @@ impl EncryptDict {
     pub fn decrypt_stream(&self, data: &[u8], obj_num: u32, gen_num: u32) -> PDFResult<Vec<u8>> {
         let _ = self.get_encryption_key()?; // Ensure key is derived
 
-        match self.algorithm() {
-            EncryptionAlgorithm::RC4 => {
+        match self.cipher_for(true) {
+            // Identity (/StmF Identity or /CFM /None): stream stored as plaintext.
+            None => Ok(data.to_vec()),
+            Some(EncryptionAlgorithm::RC4) => {
                 // Build object-specific key and decrypt with RC4
-                let key = self.build_object_key(obj_num, gen_num);
+                let key = self.build_object_key(obj_num, gen_num, false);
                 let mut cipher = ARC4Cipher::new(&key);
                 Ok(cipher.encrypt_block(data)) // RC4 is symmetric
             }
-            EncryptionAlgorithm::AES128 => {
+            Some(EncryptionAlgorithm::AES128) => {
                 // Build object-specific key and decrypt with AES-128
-                let key = self.build_object_key(obj_num, gen_num);
+                let key = self.build_object_key(obj_num, gen_num, true);
 
                 // Convert Vec<u8> to [u8; 16]
                 if key.len() != 16 {
@@ -557,7 +630,7 @@ impl EncryptDict {
 
                 Ok(cipher.decrypt(encrypted_data, &iv_array))
             }
-            EncryptionAlgorithm::AES256 => {
+            Some(EncryptionAlgorithm::AES256) => {
                 // AES-256 uses the encryption key directly
                 let key = self.get_encryption_key()?;
 
@@ -868,6 +941,8 @@ mod tests {
             encrypt_metadata: true,
             length: None,
             encryption_key: None,
+            stmf_cfm: None,
+            strf_cfm: None,
         };
 
         // Test user password
@@ -991,6 +1066,8 @@ mod tests {
             encrypt_metadata: true,
             length: None,
             encryption_key: None,
+            stmf_cfm: None,
+            strf_cfm: None,
         };
 
         // Test blank password (should succeed)
@@ -1050,6 +1127,8 @@ mod tests {
             encrypt_metadata: true,
             length: None,
             encryption_key: None,
+            stmf_cfm: None,
+            strf_cfm: None,
         };
 
         // Note: PDF20 tests are currently failing due to algorithm implementation issues
@@ -1083,6 +1162,8 @@ mod tests {
             ue: None,
             permissions: PDFPermissions::from_p_value(0xFFFFFFFC),
             encrypt_metadata: true,
+            stmf_cfm: None,
+            strf_cfm: None,
             length: None,
             encryption_key: Some(vec![
                 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D,
@@ -1092,9 +1173,9 @@ mod tests {
 
         // Derive object key for object 123, generation 0
         // The key should be deterministic based on the encryption key + obj/num
-        let key1 = encrypt_dict.build_object_key(123, 0);
-        let key2 = encrypt_dict.build_object_key(123, 0);
-        let key3 = encrypt_dict.build_object_key(124, 0);
+        let key1 = encrypt_dict.build_object_key(123, 0, false);
+        let key2 = encrypt_dict.build_object_key(123, 0, false);
+        let key3 = encrypt_dict.build_object_key(124, 0, false);
 
         // Same obj/gen should produce same key
         assert_eq!(key1, key2);
@@ -1164,6 +1245,8 @@ mod tests {
             encrypt_metadata: true,
             length: None,
             encryption_key: None,
+            stmf_cfm: None,
+            strf_cfm: None,
         };
 
         // Test that empty password works
@@ -1237,6 +1320,8 @@ mod tests {
             encrypt_metadata: true,
             length: None,
             encryption_key: None,
+            stmf_cfm: None,
+            strf_cfm: None,
         };
 
         let result = encrypt_dict.derive_encryption_key_with_file_id(password, &file_id);
@@ -1263,6 +1348,8 @@ mod tests {
                 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D,
                 0x0E, 0x0F,
             ]),
+            stmf_cfm: None,
+            strf_cfm: None,
         };
 
         // Test data
@@ -1315,6 +1402,8 @@ mod tests {
                 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B,
                 0x1C, 0x1D, 0x1E, 0x1F,
             ]),
+            stmf_cfm: None,
+            strf_cfm: None,
         };
 
         // Test data
@@ -1412,6 +1501,8 @@ mod tests {
                 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D,
                 0x0E, 0x0F,
             ]),
+            stmf_cfm: None,
+            strf_cfm: None,
         };
 
         // Test data (simulating compressed stream content)

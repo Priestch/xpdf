@@ -109,9 +109,11 @@ impl<'a, D: Device> RenderingContext<'a, D> {
 
     // === Path Painting Operators ===
     pub(super) fn stroke(&mut self) -> PDFResult<()> {
-        // PDF spec §6.2.11: /None colorant produces no visible output.
+        // PDF spec §6.2.11: /None colorant produces no visible output (act like `n`).
         if self.current_state().stroke_color_is_none {
+            self.apply_pending_clip()?;
             self.current_path.begin();
+            self.device.begin_path();
             return Ok(());
         }
         self.apply_pending_clip()?;
@@ -196,9 +198,11 @@ impl<'a, D: Device> RenderingContext<'a, D> {
         self.stroke()
     }
     pub(super) fn fill(&mut self, rule: FillRule) -> PDFResult<()> {
-        // PDF spec §6.2.11: /None colorant produces no visible output.
+        // PDF spec §6.2.11: /None colorant produces no visible output (act like `n`).
         if self.current_state().fill_color_is_none {
+            self.apply_pending_clip()?;
             self.current_path.begin();
+            self.device.begin_path();
             return Ok(());
         }
 
@@ -257,6 +261,8 @@ impl<'a, D: Device> RenderingContext<'a, D> {
         let stroke_color = self.effective_stroke_color();
         if (state.fill_alpha - state.stroke_alpha).abs() > f64::EPSILON
             || fill_color != stroke_color
+            || state.fill_color_is_none
+            || state.stroke_color_is_none
         {
             let saved_path = self.current_path.clone();
             self.fill(rule)?;

@@ -432,6 +432,13 @@ impl<'a, D: Device> RenderingContext<'a, D> {
                         let _ = self.device.set_font_raw_cid_codes(font_name, true);
                     }
 
+                    // Stream `/CIDToGIDMap`: CID → GID must come from the
+                    // stream, never from the identity fallback (pdf.js
+                    // `readCidToGidMap`; bug 1186827).
+                    if let Some(map) = self.extract_cid_to_gid_map(&font_dict_info, resolver) {
+                        let _ = self.device.set_font_cid_to_gid_map(font_name, &map);
+                    }
+
                     // Type0 with a CMap-stream /Encoding: the shown codes map
                     // to CIDs via that stream (pdf.js bug 920426 — CMap-data
                     // with only strings). Parse it and remap text codes to
@@ -643,6 +650,49 @@ impl<'a, D: Device> RenderingContext<'a, D> {
         }
 
         saw_width.then_some((0, table, default_width))
+    }
+
+    /// Decode a CIDFontType2 `/CIDToGIDMap` *stream* into a dense `Vec<u16>`
+    /// indexed by CID (missing/zero entry = no glyph).
+    ///
+    /// Source: pdf.js `readCidToGidMap` (evaluator.js) — big-endian u16
+    /// pairs; zero entries are skipped and a CID beyond the stream maps to
+    /// nothing. Without this, subset fonts that renumber glyphs (e.g.
+    /// pdfjs/bug1186827, GID = CID - 31) fall back to GID = CID and render
+    /// scrambled.
+    pub(super) fn extract_cid_to_gid_map(
+        &self,
+        font_dict: &crate::core::font::FontDict,
+        resolver: &mut dyn PageResolver,
+    ) -> Option<Vec<u16>> {
+        let cid_obj = Self::resolve_first_descendant_cid_dict(font_dict, resolver)?;
+        let cid_dict = match cid_obj.as_ref() {
+            PDFObject::Dictionary(dict) => dict,
+            PDFObject::Stream { dict, .. } => dict,
+            _ => return None,
+        };
+        // Only CIDFontType2 glyph indices live in a glyf/CFF sfnt INDEX that
+        // the map addresses; CIDFontType0 maps CIDs through the CFF charset.
+        match cid_dict.get("Subtype") {
+            Some(PDFObject::Name(name)) if name == "CIDFontType2" => {}
+            _ => return None,
+        }
+        let map_obj = resolver.resolve_if_ref(cid_dict.get("CIDToGIDMap")?).ok()?;
+        let PDFObject::Stream { dict, data } = &*map_obj else {
+            // `/Identity` or absent — the default identity map.
+            return None;
+        };
+        let decoded = if let Some(filters) = dict.get("Filter") {
+            crate::core::decode::apply_filters(data, filters).unwrap_or_else(|_| data.clone())
+        } else {
+            data.clone()
+        };
+        let pairs = decoded.len() / 2;
+        let mut map = vec![0u16; pairs];
+        for (i, entry) in map.iter_mut().enumerate() {
+            *entry = u16::from_be_bytes([decoded[i * 2], decoded[i * 2 + 1]]);
+        }
+        Some(map)
     }
 
     /// `/DW` alone from the descendant CIDFont (when `/W` is absent).

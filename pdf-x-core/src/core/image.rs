@@ -159,6 +159,12 @@ pub struct JpegDecodeOptions {
     pub components: Option<u8>,
     /// DCTDecode DecodeParms /ColorTransform value.
     pub color_transform: Option<i32>,
+    /// /Width from the PDF image dictionary, used to sanity-check the JPEG
+    /// SOF header (see `maybe_patch_jpeg_sof_height`).
+    pub expected_width: Option<u32>,
+    /// /Height from the PDF image dictionary, used to sanity-check the JPEG
+    /// SOF header (see `maybe_patch_jpeg_sof_height`).
+    pub expected_height: Option<u32>,
 }
 
 impl ImageDecoder {
@@ -309,11 +315,14 @@ impl ImageDecoder {
             use zune_jpeg::zune_core::colorspace::ColorSpace;
             use zune_jpeg::zune_core::options::DecoderOptions;
 
+            let data = maybe_patch_jpeg_sof_height(data, jpeg_options.expected_height);
+
             let options = DecoderOptions::default()
                 .set_max_width(u16::MAX as usize)
                 .set_max_height(u16::MAX as usize);
 
-            let mut decoder = zune_jpeg::JpegDecoder::new_with_options(Cursor::new(data), options);
+            let mut decoder =
+                zune_jpeg::JpegDecoder::new_with_options(Cursor::new(data.as_ref()), options);
 
             // Try to decode headers first
             decoder
@@ -544,6 +553,204 @@ fn convert_ycck_to_cmyk(data: &mut [u8]) {
         c[0] = (434.456 - y - 1.402 * cr).clamp(0.0, 255.0) as u8;
         c[1] = (119.541 - y + 0.344 * cb + 0.714 * cr).clamp(0.0, 255.0) as u8;
         c[2] = (481.816 - y - 1.772 * cb).clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Patch a bogus JPEG SOF height in place (returns `Cow::Owned` only when a
+/// patch was applied).
+///
+/// Some PDFs (pdf.js issues 10880, 10989, 15492) carry JPEGs whose SOF height
+/// is wildly larger than the PDF `/Height` — usually 0xFF00 (65280) or 0 —
+/// from a 16-bit truncation bug in the producer. Decoding at the SOF height
+/// allocates gigabytes or fails outright, so we trust the image dictionary
+/// and rewrite the SOF height before handing the bytes to the decoder.
+///
+/// Source: pdf.js `src/core/jpg.js:166-178` (patchImgParams).
+pub fn maybe_patch_jpeg_sof_height(
+    data: &[u8],
+    expected_height: Option<u32>,
+) -> std::borrow::Cow<'_, [u8]> {
+    use std::borrow::Cow;
+
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+        return Cow::Borrowed(data);
+    }
+
+    let mut pos = 2usize;
+    while pos < data.len() {
+        // Skip 0xFF fill bytes before a marker.
+        while pos < data.len() && data[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= data.len() {
+            break;
+        }
+        let marker = data[pos];
+        pos += 1;
+        if marker == 0x00 {
+            continue;
+        }
+        if marker == 0xD9 || marker == 0xDA {
+            // EOI / SOS: entropy-coded data follows, no more metadata.
+            break;
+        }
+        if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            // Standalone markers carry no length payload.
+            continue;
+        }
+
+        if pos + 2 > data.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > data.len() {
+            break;
+        }
+
+        let is_sof = (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC);
+        if is_sof && seg_len >= 7 {
+            // 2 bytes segment length + 1 byte sample precision, then height.
+            let h_pos = pos + 3;
+            let sof_h = u16::from_be_bytes([data[h_pos], data[h_pos + 1]]);
+
+            let replacement = if sof_h == 0 {
+                // Height 0: look for a DNL segment further on, else fall back
+                // to the dictionary height (pdf.js does the same in order).
+                find_dnl_height(data, pos + seg_len)
+                    .or_else(|| expected_height.filter(|&h| (1..=65535).contains(&h)))
+            } else {
+                expected_height
+                    .filter(|&h| (1..=65535).contains(&h))
+                    .filter(|&h| ((sof_h as f64) / (h as f64)).round() >= 5.0)
+            };
+
+            if let Some(h_new) = replacement {
+                let mut patched = data.to_vec();
+                patched[h_pos..h_pos + 2].copy_from_slice(&(h_new as u16).to_be_bytes());
+                return Cow::Owned(patched);
+            }
+            return Cow::Borrowed(data);
+        }
+
+        pos += seg_len;
+    }
+
+    Cow::Borrowed(data)
+}
+
+/// Scan segments after `from` for a DNL (0xDC) marker carrying the height.
+fn find_dnl_height(data: &[u8], from: usize) -> Option<u32> {
+    let mut pos = from;
+    while pos < data.len() {
+        while pos < data.len() && data[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= data.len() {
+            return None;
+        }
+        let marker = data[pos];
+        pos += 1;
+        if marker == 0x00 {
+            continue;
+        }
+        if marker == 0xD9 {
+            return None;
+        }
+        if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        if pos + 2 > data.len() {
+            return None;
+        }
+        let seg_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > data.len() {
+            return None;
+        }
+        if marker == 0xDC && seg_len == 4 {
+            let dnl_pos = pos + 2;
+            return Some(u16::from_be_bytes([data[dnl_pos], data[dnl_pos + 1]]) as u32);
+        }
+        pos += seg_len;
+        if marker == 0xDA {
+            // SOS: DNL (0xFF 0xDC) may appear after the first scan's entropy
+            // data (ITU T.81 §B.2.5). Skip stuffed/restart bytes to next marker.
+            while pos + 1 < data.len() {
+                if data[pos] != 0xFF {
+                    pos += 1;
+                    continue;
+                }
+                let next = data[pos + 1];
+                if next == 0x00 || next == 0xFF || (0xD0..=0xD7).contains(&next) {
+                    pos += 2;
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Minimal JPEG: SOI + SOF0 (precision 8, height, width, 1 component)
+    /// followed by an SOS and a payload byte.
+    fn sof_jpeg(height: u16) -> Vec<u8> {
+        let mut data = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08];
+        data.extend_from_slice(&height.to_be_bytes());
+        data.extend_from_slice(&3712u16.to_be_bytes()); // width
+        data.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]); // 1 comp
+        data.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x00]); // SOS + payload
+        data
+    }
+
+    #[test]
+    fn patches_bogus_sof_height_from_dict() {
+        // sof_h = 65280 (0xFF00 truncation), dict says 3712 -> ratio ~17.6.
+        let data = sof_jpeg(65280);
+        let out = maybe_patch_jpeg_sof_height(&data, Some(3712));
+        let patched = match out {
+            std::borrow::Cow::Owned(p) => p,
+            std::borrow::Cow::Borrowed(_) => panic!("expected a patched copy"),
+        };
+        assert_eq!(&patched[7..9], &3712u16.to_be_bytes());
+    }
+
+    #[test]
+    fn normal_sof_height_is_borrowed() {
+        // SOF matches the dictionary: no allocation, no patch.
+        let data = sof_jpeg(3712);
+        let out = maybe_patch_jpeg_sof_height(&data, Some(3712));
+        assert!(matches!(out, std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn sof_height_zero_uses_dnl_then_dict() {
+        // DNL segment after the SOF: height at dnl_pos + 2.
+        let mut data = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x00];
+        data.extend_from_slice(&3712u16.to_be_bytes());
+        data.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+        data.extend_from_slice(&[0xFF, 0xDC, 0x00, 0x04]); // DNL, len 4
+        data.extend_from_slice(&2048u16.to_be_bytes()); // DNL height
+        data.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x00]);
+        let out = maybe_patch_jpeg_sof_height(&data, Some(3712));
+        match out {
+            std::borrow::Cow::Owned(p) => assert_eq!(&p[7..9], &2048u16.to_be_bytes()),
+            std::borrow::Cow::Borrowed(_) => panic!("expected a patched copy"),
+        }
+
+        // No DNL present: fall back to the dictionary height.
+        let mut data = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x00];
+        data.extend_from_slice(&3712u16.to_be_bytes());
+        data.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+        data.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x00]);
+        let out = maybe_patch_jpeg_sof_height(&data, Some(3712));
+        match out {
+            std::borrow::Cow::Owned(p) => assert_eq!(&p[7..9], &3712u16.to_be_bytes()),
+            std::borrow::Cow::Borrowed(_) => panic!("expected a patched copy"),
+        }
     }
 }
 

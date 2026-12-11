@@ -1430,18 +1430,23 @@ impl XRef {
                     if let Some(PDFObject::Ref(length_ref)) = dict.get("Length") {
                         if let Ok(length_obj) = self.fetch(length_ref.num, length_ref.generation) {
                             if let PDFObject::Number(n) = length_obj.as_ref() {
-                                let declared_len = *n as usize;
-                                if declared_len != data.len() {
-                                    // Re-read stream bytes from source at the correct
-                                    // offset. The stream data starts after "stream\n"
-                                    // (or "stream\r\n") in the raw bytes at offset_value.
-                                    if let Ok(corrected) = self
-                                        .reread_stream_bytes(offset_value as usize, declared_len)
-                                    {
-                                        object = PDFObject::Stream {
-                                            dict: dict.clone(),
-                                            data: corrected,
-                                        };
+                                // Bogus negative /Length values must not wrap to a
+                                // huge usize; pdf.js makeStream ignores those.
+                                if *n >= 0.0 {
+                                    let declared_len = *n as usize;
+                                    if declared_len != data.len() {
+                                        // Re-read stream bytes from source at the correct
+                                        // offset. The stream data starts after "stream\n"
+                                        // (or "stream\r\n") in the raw bytes at offset_value.
+                                        if let Ok(corrected) = self.reread_stream_bytes(
+                                            offset_value as usize,
+                                            declared_len,
+                                        ) {
+                                            object = PDFObject::Stream {
+                                                dict: dict.clone(),
+                                                data: corrected,
+                                            };
+                                        }
                                     }
                                 }
                             }
@@ -1513,11 +1518,15 @@ impl XRef {
                 }
             }
         }
-        // Skip to next line (consume CR/LF after 'stream' keyword)
+        // Skip to next line: a single EOL marker after 'stream'. Per the spec
+        // it is \r\n, \n, or a lone \r — a lone \r must NOT swallow the byte
+        // that follows (pdf.js makeStream only consumes an LF after a CR).
         loop {
             match lexer.get_stream_byte() {
                 Ok(0x0D) => {
-                    let _ = lexer.get_stream_byte(); // consume optional LF
+                    if lexer.current_char_is(0x0A) {
+                        let _ = lexer.get_stream_byte(); // consume the LF of a CRLF pair
+                    }
                     break;
                 }
                 Ok(0x0A) => break,
@@ -1526,13 +1535,48 @@ impl XRef {
             }
         }
 
-        // Read exactly declared_len bytes
+        // Read exactly declared_len bytes. A short read means the indirect
+        // /Length lied — fail so the caller keeps its endstream-scanned data.
         let mut bytes = Vec::with_capacity(declared_len);
         for _ in 0..declared_len {
             match lexer.get_stream_byte() {
                 Ok(b) => bytes.push(b),
+                Err(_) => {
+                    return Err(PDFError::Generic(
+                        "Indirect /Length mismatch with endstream".into(),
+                    ));
+                }
+            }
+        }
+
+        // Verify 'endstream' actually follows (after optional whitespace) so a
+        // bogus /Length (e.g. 0 on a non-empty stream) can't truncate data.
+        // 64 bytes of lookahead tolerate whitespace/junk from sloppy producers
+        // and the classic 'endsteam'/'endstea' typos pdf.js tolerates.
+        let mut lookahead = Vec::with_capacity(64);
+        while lookahead.len() < 64 {
+            match lexer.get_stream_byte() {
+                Ok(b) => lookahead.push(b),
                 Err(_) => break,
             }
+        }
+        let first_non_ws = lookahead
+            .iter()
+            .position(|b| !matches!(b, 0x00 | 0x09 | 0x0A | 0x0C | 0x0D | 0x20))
+            .unwrap_or(lookahead.len());
+        let rest = &lookahead[first_non_ws..];
+        let ws_after = |i: usize| {
+            rest.get(i).map_or(true, |b| {
+                matches!(b, 0x00 | 0x09 | 0x0A | 0x0C | 0x0D | 0x20)
+            })
+        };
+        let aligned = rest.starts_with(b"endstream")
+            || (rest.starts_with(b"endsteam") && ws_after(8))
+            || (rest.starts_with(b"endstea") && ws_after(7));
+        if !aligned {
+            return Err(PDFError::Generic(
+                "Indirect /Length mismatch with endstream".into(),
+            ));
         }
         Ok(bytes)
     }
@@ -2323,6 +2367,80 @@ mod tests {
         let _ = xref
             .fetch(1, 0)
             .expect("circular fetch terminates, not stack-overflows");
+    }
+
+    /// An indirect /Length that resolves to 0 on a NON-empty stream must not
+    /// truncate the data: reread_stream_bytes rejects the mismatch, so the
+    /// endstream-scanned bytes from initial parsing survive (pdf.js makeStream).
+    #[test]
+    fn indirect_length_zero_preserves_nonempty_stream() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"1 0 obj\n<< /Length 2 0 R >>\nstream\n");
+        let payload = b"hello stream bytes";
+        data.extend_from_slice(payload);
+        data.extend_from_slice(b"\nendstream\nendobj\n");
+        data.extend_from_slice(b"2 0 obj\n0\nendobj\n");
+        let stream = Box::new(Stream::from_bytes(data.clone())) as Box<dyn DocumentSource>;
+        let mut xref = XRef::new(stream);
+        let p1 = data.windows(7).position(|w| w == b"1 0 obj").unwrap();
+        let p2 = data.windows(7).position(|w| w == b"2 0 obj").unwrap();
+        xref.entries.push(None);
+        xref.entries.push(Some(XRefEntry::Uncompressed {
+            offset: p1 as u64,
+            generation: 0,
+        }));
+        xref.entries.push(Some(XRefEntry::Uncompressed {
+            offset: p2 as u64,
+            generation: 0,
+        }));
+
+        match xref.fetch(1, 0).expect("object should fetch").as_ref() {
+            PDFObject::Stream { data, .. } => {
+                // Without a valid declared /Length, parser.rs keeps all bytes
+                // up to `endstream` (including the trailing '\n' before it).
+                assert_eq!(
+                    data, b"hello stream bytes\n",
+                    "bogus /Length 0 must not truncate a non-empty stream"
+                );
+            }
+            other => panic!("expected stream, got {other:?}"),
+        }
+    }
+
+    /// `stream\r<data>\r\nendstream` with an exact indirect /Length must round-trip
+    /// the payload exactly: a lone \r EOL must not eat byte 0, and the trailing
+    /// \r\n before endstream must not be kept.
+    #[test]
+    fn indirect_length_exact_lone_cr_keeps_first_byte() {
+        let payload: &[u8] = &[0x0D, 0xFF, 0x00, 0x42, 0x0A]; // starts with a lone CR
+        let mut data = Vec::new();
+        data.extend_from_slice(b"1 0 obj\n<< /Length 2 0 R >>\nstream\r");
+        data.extend_from_slice(payload);
+        data.extend_from_slice(b"\r\nendstream\nendobj\n");
+        data.extend_from_slice(format!("2 0 obj\n{}\nendobj\n", payload.len()).as_bytes());
+        let stream = Box::new(Stream::from_bytes(data.clone())) as Box<dyn DocumentSource>;
+        let mut xref = XRef::new(stream);
+        let p1 = data.windows(7).position(|w| w == b"1 0 obj").unwrap();
+        let p2 = data.windows(7).position(|w| w == b"2 0 obj").unwrap();
+        xref.entries.push(None);
+        xref.entries.push(Some(XRefEntry::Uncompressed {
+            offset: p1 as u64,
+            generation: 0,
+        }));
+        xref.entries.push(Some(XRefEntry::Uncompressed {
+            offset: p2 as u64,
+            generation: 0,
+        }));
+
+        match xref.fetch(1, 0).expect("object should fetch").as_ref() {
+            PDFObject::Stream { data, .. } => {
+                assert_eq!(
+                    data, payload,
+                    "exact /Length with lone-CR EOL must return the exact payload"
+                );
+            }
+            other => panic!("expected stream, got {other:?}"),
+        }
     }
 }
 

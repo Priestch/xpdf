@@ -573,6 +573,8 @@ use crate::common::{run_render_test, run_render_test_with_password};
 #[test] fn pdfjs_issue19319() { run_render_test("pdfjs_issue19319", "downloads/pdfjs/issue19319.pdf", Some("1..=1")); }
 #[test] fn pdfjs_issue1936() { run_render_test("pdfjs_issue1936", "downloads/pdfjs/issue1936.pdf", Some("..=0")); }
 #[test] fn pdfjs_issue19360() { run_render_test("pdfjs_issue19360", "downloads/pdfjs/issue19360.pdf", None); }
+#[test] fn pdfjs_issue19484_1() { run_render_test("pdfjs_issue19484_1", "downloads/pdfjs/issue19484_1.pdf", None); }
+#[test] fn pdfjs_issue19484_2() { run_render_test("pdfjs_issue19484_2", "downloads/pdfjs/issue19484_2.pdf", None); }
 #[test] fn pdfjs_issue19494() { run_render_test("pdfjs_issue19494", "downloads/pdfjs/issue19494.pdf", Some("..=0")); }
 #[test] fn pdfjs_issue19510() { run_render_test("pdfjs_issue19510", "downloads/pdfjs/issue19510.pdf", None); }
 #[test] fn pdfjs_issue19532() { run_render_test("pdfjs_issue19532", "downloads/pdfjs/issue19532.pdf", None); }
@@ -806,6 +808,7 @@ use crate::common::{run_render_test, run_render_test_with_password};
 #[test] fn pdfjs_operator_in_TJ_array() { run_render_test("pdfjs_operator_in_TJ_array", "downloads/pdfjs/operator-in-TJ-array.pdf", None); }
 #[test] fn pdfjs_pattern_text_embedded_font() { run_render_test("pdfjs_pattern_text_embedded_font", "downloads/pdfjs/pattern_text_embedded_font.pdf", None); }
 #[test] fn pdfjs_personwithdog() { run_render_test("pdfjs_personwithdog", "downloads/pdfjs/personwithdog.pdf", None); }
+#[test] fn pdfjs_protectip() { run_render_test("pdfjs_protectip", "downloads/pdfjs/protectip.pdf", None); }
 #[test] fn pdfjs_shavian_load() { run_render_test("pdfjs_shavian_load", "downloads/pdfjs/shavian-load.pdf", None); }
 #[test] fn pdfjs_simpletype3font() { run_render_test("pdfjs_simpletype3font", "downloads/pdfjs/simpletype3font.pdf", None); }
 #[test] fn pdfjs_standard_fonts_no_system_fonts() { run_render_test("pdfjs_standard_fonts_no_system_fonts", "downloads/pdfjs/standard_fonts_no_system_fonts.pdf", None); }

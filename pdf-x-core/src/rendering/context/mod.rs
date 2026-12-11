@@ -184,6 +184,12 @@ pub struct RenderingContext<'a, D: Device> {
 }
 
 /// Helper function to extract a number from a PDFObject.
+///
+/// Wrong-typed operands coerce to NaN instead of erroring — pdf.js relies
+/// on JS coercion (a Name/Array in a numeric slot becomes NaN, the draw
+/// silently does nothing), and hard errors here kill the whole page on
+/// producer garbage (pdfbox/3755's fuzzed `TD /F8 1` reached this path
+/// once invalid path ops stopped aborting the stream).
 pub(super) fn extract_number(
     args: &[crate::core::parser::PDFObject],
     index: usize,
@@ -196,9 +202,7 @@ pub(super) fn extract_number(
 
     match &args[index] {
         crate::core::parser::PDFObject::Number(n) => Ok(*n),
-        _ => Err(PDFError::content_stream_error(
-            "Expected number argument".to_string(),
-        )),
+        _ => Ok(f64::NAN),
     }
 }
 
@@ -1604,6 +1608,15 @@ pub(super) fn resolve_object_clone(
     }
 }
 
+pub(super) fn dict_resolved_number(
+    dict: &HashMap<String, PDFObject>,
+    key: &str,
+    resolver: &mut Option<&mut dyn PageResolver>,
+) -> Option<f64> {
+    let obj = dict.get(key)?.clone();
+    resolve_object_clone(obj, resolver)?.as_number()
+}
+
 pub(super) fn color_from_color_space(
     color_space: &PDFObject,
     args: &[PDFObject],
@@ -1656,7 +1669,13 @@ pub(super) fn color_from_color_space(
                 if colorant_name == Some("None") {
                     return None;
                 }
-                let tint = extract_number(args, 0).ok()?;
+                // Separation operand: PDFObject::Null acts as 0.0 (PDFium
+                // CPDF_SeparationCS, cpdf_colorspace.cpp:1110).
+                let tint = match args.first() {
+                    Some(PDFObject::Number(n)) => *n,
+                    Some(PDFObject::Null) => 0.0,
+                    _ => return None,
+                };
                 let alternate = resolve_object_clone(arr[2].as_ref().clone(), resolver)?;
                 let tint_fn = resolve_object_clone(arr[3].as_ref().clone(), resolver)?;
                 let alternate_components = components_for_color_space(&alternate, resolver).max(1);
@@ -1681,14 +1700,17 @@ pub(super) fn color_from_color_space(
                     Some(a) => a,
                     None => return None,
                 };
-                // PDF spec §6.2.11: all-None colorants produce no visible output.
-                let all_none = colorants
+                // PDFium CPDF_DeviceNCS (cpdf_colorspace.cpp:1180-1222) always
+                // evaluates the tint transform — even for all-/None colorants —
+                // unlike Separation /None which suppresses output entirely.
+                let tint_values: Vec<f64> = args
                     .iter()
-                    .all(|c| c.as_ref().as_name() == Some("None"));
-                if all_none {
-                    return None;
-                }
-                let tint_values: Vec<f64> = args.iter().filter_map(|a| a.as_number()).collect();
+                    .map(|a| match a {
+                        PDFObject::Number(n) => Some(*n),
+                        PDFObject::Null => Some(0.0),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<f64>>>()?;
                 if tint_values.len() != colorants.len() {
                     return None;
                 }
@@ -1716,6 +1738,9 @@ pub(super) fn color_from_color_space(
                 );
                 result
             }
+            Some(PDFObject::Name(name)) if (name == "Indexed" || name == "I") && arr.len() >= 4 => {
+                decode_indexed_color(arr, args, resolver)
+            }
             Some(PDFObject::Name(name)) if name == "ICCBased" && arr.len() >= 2 => {
                 color_from_icc_based(arr[1].as_ref(), args, resolver)
             }
@@ -1725,10 +1750,98 @@ pub(super) fn color_from_color_space(
     }
 }
 
-/// Check if a color space has a /None colorant (PDF spec §6.2.11).
-///
-/// Separation with colorant "None" or DeviceN with all-None colorants
-/// shall not produce any visible output.
+/// Extract the /Indexed lookup table bytes from string, hex string, or
+/// (possibly indirect, filtered) stream form. Ported from PDFium
+/// CPDF_IndexedCS::v_Load (core/fpdfapi/page/cpdf_colorspace.cpp:1012-1096).
+pub(super) fn extract_indexed_lookup_bytes(
+    obj: &PDFObject,
+    resolver: &mut Option<&mut dyn PageResolver>,
+) -> Option<Vec<u8>> {
+    match obj {
+        PDFObject::Ref(_) => {
+            let resolved = resolve_object_clone(obj.clone(), resolver)?;
+            extract_indexed_lookup_bytes(&resolved, resolver)
+        }
+        PDFObject::String(bytes) | PDFObject::HexString(bytes) => Some(bytes.clone()),
+        PDFObject::Stream { dict, data } => {
+            let bytes = match dict.get("Filter").or_else(|| dict.get("F")) {
+                Some(filter) => crate::core::decode::apply_filters(data, filter).ok()?,
+                None => data.clone(),
+            };
+            // Indexed lookups are one byte per base component
+            // (default_columns = 1); no-op when Predictor <= 1.
+            let (bytes, _) = apply_predictor_from_parms(bytes, dict, 1, resolver);
+            Some(bytes)
+        }
+        _ => None,
+    }
+}
+
+/// Look up an Indexed color: truncate the operand toward zero and reject
+/// out-of-range indices (no half-up rounding, no clamping — PDFium returns
+/// 0xFFFFFFFF for those), then slice `m` base components out of the lookup
+/// table and convert them in the base space. Ported from PDFium
+/// CPDF_IndexedCS::GetRGB at core/fpdfapi/page/cpdf_indexedcs.cpp:80-99.
+pub(super) fn decode_indexed_color(
+    arr: &[Box<PDFObject>],
+    args: &[PDFObject],
+    resolver: &mut Option<&mut dyn PageResolver>,
+) -> Option<Color> {
+    let base = resolve_object_clone(arr.get(1)?.as_ref().clone(), resolver)?;
+    let hival_num = resolve_object_clone(arr.get(2)?.as_ref().clone(), resolver)?.as_number()?;
+    let hival = (hival_num as i64).clamp(0, 255) as usize;
+    let lookup = extract_indexed_lookup_bytes(arr.get(3)?.as_ref(), resolver)?;
+
+    let x = match args.first() {
+        Some(PDFObject::Number(n)) => *n,
+        Some(PDFObject::Null) => 0.0,
+        _ => return None,
+    };
+    if !x.is_finite() {
+        return None;
+    }
+    let index_i64 = x as i64;
+    if index_i64 < 0 || index_i64 > hival as i64 {
+        return None;
+    }
+    let index = index_i64 as usize;
+
+    let m = components_for_color_space(&base, resolver);
+    if m == 0 {
+        return None;
+    }
+    if (index + 1) * m > lookup.len() {
+        return None;
+    }
+
+    // Lab-range base spaces need their bytes mapped onto [0,100] /
+    // [amin,amax] / [bmin,bmax] instead of [0,1].
+    if let PDFObject::Array(base_arr) = &base {
+        if matches!(base_arr.first().map(|v| v.as_ref()), Some(PDFObject::Name(n)) if n == "Lab") {
+            let (_, _, _, amin, amax, bmin, bmax) = parse_lab_params(base_arr);
+            let b0 = lookup.get(index * m).copied().unwrap_or(0) as f64 / 255.0;
+            let b1 = lookup.get(index * m + 1).copied().unwrap_or(0) as f64 / 255.0;
+            let b2 = lookup.get(index * m + 2).copied().unwrap_or(0) as f64 / 255.0;
+            let lab_components = [
+                b0 * 100.0,
+                amin + b1 * (amax - amin),
+                bmin + b2 * (bmax - bmin),
+            ];
+            return color_from_components(&base, &lab_components, resolver);
+        }
+    }
+
+    let components: Vec<f64> = (0..m)
+        .map(|i| lookup.get(index * m + i).copied().unwrap_or(0) as f64 / 255.0)
+        .collect();
+    color_from_components(&base, &components, resolver)
+}
+
+/// Check if a color space has a /None colorant suppressing output
+/// (PDF spec §6.2.11). Only Separation with colorant "None" qualifies:
+/// PDFium's CPDF_SeparationCS (cpdf_colorspace.cpp:1110) suppresses for
+/// /None, but CPDF_DeviceNCS (1180-1222) still evaluates the tint
+/// transform, so DeviceN [/None] paints via its alternate space.
 pub(super) fn is_none_colorant(color_space: &PDFObject) -> bool {
     let arr = match color_space {
         PDFObject::Array(a) => a,
@@ -1738,14 +1851,6 @@ pub(super) fn is_none_colorant(color_space: &PDFObject) -> bool {
         Some(PDFObject::Name(name)) if name == "Separation" && arr.len() >= 2 => {
             arr.get(1).and_then(|v| v.as_ref().as_name()) == Some("None")
         }
-        Some(PDFObject::Name(name)) if name == "DeviceN" && arr.len() >= 2 => arr
-            .get(1)
-            .and_then(|v| v.as_ref().as_array())
-            .is_some_and(|colorants| {
-                colorants
-                    .iter()
-                    .all(|c| c.as_ref().as_name() == Some("None"))
-            }),
         _ => false,
     }
 }
@@ -1787,6 +1892,15 @@ pub(super) fn initial_color_for_color_space(
                 &[PDFObject::Number(1.0)],
                 resolver,
             ),
+            // Indexed initial color = lookup of index 0 (PDFium
+            // CPDF_IndexedCS, cpdf_colorspace.cpp:1012-1096).
+            Some(PDFObject::Name(name)) if (name == "Indexed" || name == "I") => {
+                color_from_color_space(
+                    &PDFObject::Array(arr.clone()),
+                    &[PDFObject::Number(0.0)],
+                    resolver,
+                )
+            }
             Some(PDFObject::Name(name)) if name == "ICCBased" && arr.len() >= 2 => {
                 let profile = resolve_object_clone(arr[1].as_ref().clone(), resolver)
                     .unwrap_or_else(|| arr[1].as_ref().clone());
@@ -1841,6 +1955,21 @@ pub(super) fn color_from_components(
                     bmax,
                 ))
             }
+            // Calibrated / tint spaces take their components as operands
+            // (shared with color_from_color_space).
+            Some(PDFObject::Name(name))
+                if (name == "CalRGB" || name == "CalGray" || name == "Separation")
+                    && components.len() <= 4 =>
+            {
+                let args: Vec<PDFObject> =
+                    components.iter().map(|v| PDFObject::Number(*v)).collect();
+                color_from_color_space(&PDFObject::Array(arr.clone()), &args, resolver)
+            }
+            Some(PDFObject::Name(name)) if name == "DeviceN" && components.len() <= 32 => {
+                let args: Vec<PDFObject> =
+                    components.iter().map(|v| PDFObject::Number(*v)).collect();
+                color_from_color_space(&PDFObject::Array(arr.clone()), &args, resolver)
+            }
             Some(PDFObject::Name(name)) if name == "ICCBased" && arr.len() >= 2 => {
                 let profile = resolve_object_clone(arr[1].as_ref().clone(), resolver)?;
                 // Lab-PCS profiles: the raw fallback inside
@@ -1890,6 +2019,14 @@ pub(super) fn components_for_color_space(
         },
         PDFObject::Array(arr) => match arr.first().map(|item| item.as_ref()) {
             Some(PDFObject::Name(name)) if name == "Lab" => 3,
+            Some(PDFObject::Name(name)) if name == "CalGray" => 1,
+            Some(PDFObject::Name(name)) if name == "CalRGB" => 3,
+            Some(PDFObject::Name(name)) if name == "Separation" => 1,
+            Some(PDFObject::Name(name)) if name == "DeviceN" && arr.len() >= 2 => {
+                resolve_object_clone(arr[1].as_ref().clone(), resolver)
+                    .and_then(|obj| obj.as_array().map(|a| a.len()))
+                    .unwrap_or(0)
+            }
             Some(PDFObject::Name(name)) if name == "ICCBased" && arr.len() >= 2 => {
                 let profile = resolve_object_clone(arr[1].as_ref().clone(), resolver);
                 profile
@@ -2692,36 +2829,72 @@ pub(super) fn jpeg_decode_options(
     dict: &HashMap<String, PDFObject>,
     components: Option<u8>,
     color_space_name: Option<&'static str>,
+    resolver: &mut Option<&mut dyn PageResolver>,
 ) -> crate::core::image::JpegDecodeOptions {
     let _ = color_space_name;
-    let color_transform = dct_color_transform(dict);
+    let color_transform = dct_color_transform(dict, resolver);
+    let expected_width = jpeg_dict_dimension(dict, &["Width", "W"], resolver);
+    let expected_height = jpeg_dict_dimension(dict, &["Height", "H"], resolver);
     crate::core::image::JpegDecodeOptions {
         components,
         color_transform,
+        expected_width,
+        expected_height,
     }
 }
 
-pub(super) fn dct_color_transform(dict: &HashMap<String, PDFObject>) -> Option<i32> {
-    decode_parms_for_filter(dict, "DCTDecode")
-        .or_else(|| decode_parms_for_filter(dict, "DCT"))
+/// /Width (or /W), /Height (or /H) from an image dictionary as a positive u32,
+/// resolving indirect refs (pdf.js jpg.js uses these to patch bogus SOF
+/// heights — see `maybe_patch_jpeg_sof_height`).
+fn jpeg_dict_dimension(
+    dict: &HashMap<String, PDFObject>,
+    keys: &[&str],
+    resolver: &mut Option<&mut dyn PageResolver>,
+) -> Option<u32> {
+    let raw = keys.iter().find_map(|key| dict.get(*key))?;
+    let obj = match raw {
+        PDFObject::Ref(_) => resolve_object_clone(raw.clone(), resolver)?,
+        _ => raw.clone(),
+    };
+    obj.as_number()
+        .and_then(|n| u32::try_from(n as i64).ok())
+        .filter(|&n| n > 0)
+}
+
+pub(super) fn dct_color_transform(
+    dict: &HashMap<String, PDFObject>,
+    resolver: &mut Option<&mut dyn PageResolver>,
+) -> Option<i32> {
+    decode_parms_for_filter(dict, "DCTDecode", resolver)
+        .or_else(|| decode_parms_for_filter(dict, "DCT", resolver))
         .and_then(|parms| match parms {
-            PDFObject::Dictionary(d) => d.get("ColorTransform"),
+            PDFObject::Dictionary(d) => d.get("ColorTransform").cloned(),
             _ => None,
         })
-        .and_then(PDFObject::as_number)
+        .and_then(|o| o.as_number())
         .map(|n| n as i32)
 }
 
-pub(super) fn decode_parms_for_filter<'a>(
-    dict: &'a HashMap<String, PDFObject>,
+/// /DecodeParms (or /DP) for the named filter, resolving indirect refs both
+/// on the parms object itself and on elements of the parms array
+/// (ISO 32000-1 §7.4.7, Table 12 allows `[/FlateDecode 7 0 R]`).
+pub(super) fn decode_parms_for_filter(
+    dict: &HashMap<String, PDFObject>,
     filter_name: &str,
-) -> Option<&'a PDFObject> {
+    resolver: &mut Option<&mut dyn PageResolver>,
+) -> Option<PDFObject> {
     let decode_parms = dict.get("DecodeParms").or_else(|| dict.get("DP"))?;
     match decode_parms {
-        PDFObject::Dictionary(_) => Some(decode_parms),
+        PDFObject::Dictionary(_) => Some(decode_parms.clone()),
+        PDFObject::Ref(_) => resolve_object_clone(decode_parms.clone(), resolver),
         PDFObject::Array(parms) => {
             let index = filter_index(dict.get("Filter").or_else(|| dict.get("F")), filter_name)?;
-            parms.get(index).map(|item| item.as_ref())
+            parms.get(index).and_then(|item| match item.as_ref() {
+                PDFObject::Dictionary(_) | PDFObject::Ref(_) => {
+                    resolve_object_clone(item.as_ref().clone(), resolver)
+                }
+                _ => None,
+            })
         }
         _ => None,
     }
@@ -2758,16 +2931,23 @@ pub(super) fn apply_predictor_from_parms(
     data: Vec<u8>,
     dict: &HashMap<String, PDFObject>,
     default_columns: u32,
+    resolver: &mut Option<&mut dyn PageResolver>,
 ) -> (Vec<u8>, Option<u8>) {
     let parms = match dict.get("DecodeParms").or_else(|| dict.get("DP")) {
         Some(p) => p,
         None => return (data, None),
     };
+    // Resolve indirect /DecodeParms (or indirect array elements) first.
+    let Some(parms) = resolve_object_clone(parms.clone(), resolver) else {
+        return (data, None);
+    };
     let parms_dict = match parms {
         PDFObject::Dictionary(d) => Some(d),
-        PDFObject::Array(arr) => arr.iter().find_map(|item| match &**item {
-            PDFObject::Dictionary(d) => Some(d),
-            _ => None,
+        PDFObject::Array(arr) => arr.iter().find_map(|item| {
+            match resolve_object_clone(item.as_ref().clone(), resolver) {
+                Some(PDFObject::Dictionary(d)) => Some(d),
+                _ => None,
+            }
         }),
         _ => None,
     };
@@ -2788,15 +2968,13 @@ pub(super) fn apply_predictor_from_parms(
     };
     let bpc = match parms_dict.get("BitsPerComponent") {
         Some(PDFObject::Number(n)) => *n as usize,
-        _ => match dict.get("BitsPerComponent") {
-            Some(PDFObject::Number(n)) => *n as usize,
-            _ => 8,
-        },
+        _ => dict_resolved_number(dict, "BitsPerComponent", resolver)
+            .map(|n| n as usize)
+            .unwrap_or(8),
     };
-    let image_bpc = match dict.get("BitsPerComponent") {
-        Some(PDFObject::Number(n)) => *n as usize,
-        _ => bpc,
-    };
+    let image_bpc = dict_resolved_number(dict, "BitsPerComponent", resolver)
+        .map(|n| n as usize)
+        .unwrap_or(bpc);
     let predictor_bpc = if bpc == image_bpc {
         u8::try_from(bpc).ok()
     } else {
@@ -2809,17 +2987,13 @@ pub(super) fn apply_predictor_from_parms(
     // Compute row sizes
     let row_bytes = (cols * colors * bpc + 7) / 8;
     let image_row_bytes = (default_columns as usize * colors * image_bpc + 7) / 8;
-    let expected_image_bytes = match dict.get("Height") {
-        Some(PDFObject::Number(h)) if bpc != image_bpc => {
-            Some((*h as usize).saturating_mul(image_row_bytes))
-        }
+    let dict_height = dict_resolved_number(dict, "Height", resolver).map(|h| h as usize);
+    let expected_image_bytes = match dict_height {
+        Some(h) if bpc != image_bpc => Some(h.saturating_mul(image_row_bytes)),
         _ => None,
     };
     if pred == 2 {
-        let height = match dict.get("Height") {
-            Some(PDFObject::Number(h)) => *h as usize,
-            _ => 0,
-        };
+        let height = dict_height.unwrap_or(0);
         let target = if let Some(expected) = expected_image_bytes {
             expected.div_ceil(row_bytes).saturating_mul(row_bytes)
         } else if height > 0 {
@@ -2845,10 +3019,7 @@ pub(super) fn apply_predictor_from_parms(
     }
 
     let pred_stride = 1 + row_bytes; // stride with predictor byte per row
-    let height = match dict.get("Height") {
-        Some(PDFObject::Number(h)) => *h as usize,
-        _ => 0,
-    };
+    let height = dict_height.unwrap_or(0);
 
     let data_len = data.len();
     let pred_target = if let Some(expected) = expected_image_bytes {
@@ -3375,22 +3546,19 @@ pub(super) fn decode_smask_image(
         return None;
     }
 
-    let width = match dict.get("Width") {
-        Some(PDFObject::Number(w)) => *w as u32,
-        _ => fallback_width,
-    };
-    let height = match dict.get("Height") {
-        Some(PDFObject::Number(h)) => *h as u32,
-        _ => fallback_height,
-    };
+    let width = dict_resolved_number(dict, "Width", resolver)
+        .map(|w| w as u32)
+        .unwrap_or(fallback_width);
+    let height = dict_resolved_number(dict, "Height", resolver)
+        .map(|h| h as u32)
+        .unwrap_or(fallback_height);
     if width == 0 || height == 0 || fallback_width == 0 || fallback_height == 0 {
         return None;
     }
 
-    let bpc = match dict.get("BitsPerComponent") {
-        Some(PDFObject::Number(b)) => *b as u8,
-        _ => 8,
-    };
+    let bpc = dict_resolved_number(dict, "BitsPerComponent", resolver)
+        .map(|b| b as u8)
+        .unwrap_or(8);
 
     let filter = dict.get("Filter").or_else(|| dict.get("F"));
     let mut decoded = if let Some(filter) = filter {
@@ -3408,7 +3576,7 @@ pub(super) fn decode_smask_image(
             let color_info = image_color_space_info(dict, &mut None);
             if let Ok(image) = crate::core::image::ImageDecoder::decode_pdf_jpeg(
                 &decoded,
-                jpeg_decode_options(dict, color_info.components, color_info.name),
+                jpeg_decode_options(dict, color_info.components, color_info.name, resolver),
             ) {
                 decoded = image.data;
                 decoded_width = image.metadata.width;
@@ -3419,7 +3587,7 @@ pub(super) fn decode_smask_image(
     } else if filter_contains_any(filter, &["CCITTFaxDecode", "CCF"]) {
         #[cfg(feature = "hayro-ccitt")]
         {
-            decoded = decode_ccitt(&decoded, dict, width, height)?;
+            decoded = decode_ccitt(&decoded, dict, width, height, resolver)?;
             bpc = 1;
         }
     } else if filter_contains_any(filter, &["JPXDecode"]) {
@@ -3445,7 +3613,8 @@ pub(super) fn decode_smask_image(
         }
     }
 
-    let (decoded, predictor_bpc) = apply_predictor_from_parms(decoded, dict, decoded_width);
+    let (decoded, predictor_bpc) =
+        apply_predictor_from_parms(decoded, dict, decoded_width, resolver);
     let bpc = predictor_bpc.unwrap_or(bpc);
 
     // Soft masks are treated as single-channel coverage. Multi-channel sources
@@ -3545,11 +3714,11 @@ pub(super) fn decode_inline_image_data(
         PDFObject::Name(name) => match name.as_str() {
             "FlateDecode" | "Fl" => {
                 let decoded = crate::core::decode::decode_flate(data).ok()?;
-                Some(apply_predictor_from_parms(decoded, dict, width).0)
+                Some(apply_predictor_from_parms(decoded, dict, width, &mut None).0)
             }
             "LZWDecode" | "LZW" => {
                 let decoded = crate::core::decode::decode_lzw(data).ok()?;
-                Some(apply_predictor_from_parms(decoded, dict, width).0)
+                Some(apply_predictor_from_parms(decoded, dict, width, &mut None).0)
             }
             // Type3 glyph ImageMasks from Ghostscript/dvips often use bare
             // ASCIIHex (`/F/AHx`) rather than a filter array. Without decoding,
@@ -3562,7 +3731,7 @@ pub(super) fn decode_inline_image_data(
             "CCITTFaxDecode" | "CCF" => {
                 #[cfg(feature = "hayro-ccitt")]
                 {
-                    decode_ccitt(data, dict, width, height)
+                    decode_ccitt(data, dict, width, height, &mut None)
                 }
                 #[cfg(not(feature = "hayro-ccitt"))]
                 {
@@ -3575,7 +3744,12 @@ pub(super) fn decode_inline_image_data(
                     let color_info = image_color_space_info(dict, &mut None);
                     crate::core::image::ImageDecoder::decode_pdf_jpeg(
                         data,
-                        jpeg_decode_options(dict, color_info.components, color_info.name),
+                        jpeg_decode_options(
+                            dict,
+                            color_info.components,
+                            color_info.name,
+                            &mut None,
+                        ),
                     )
                     .ok()
                     .map(|image| image.data)
@@ -3600,7 +3774,7 @@ pub(super) fn decode_inline_image_data(
             if filter_names.contains(&"CCITTFaxDecode") || filter_names.contains(&"CCF") {
                 #[cfg(feature = "hayro-ccitt")]
                 {
-                    decode_ccitt(&decoded, dict, width, height)
+                    decode_ccitt(&decoded, dict, width, height, &mut None)
                 }
                 #[cfg(not(feature = "hayro-ccitt"))]
                 {
@@ -3612,7 +3786,12 @@ pub(super) fn decode_inline_image_data(
                     let color_info = image_color_space_info(dict, &mut None);
                     crate::core::image::ImageDecoder::decode_pdf_jpeg(
                         &decoded,
-                        jpeg_decode_options(dict, color_info.components, color_info.name),
+                        jpeg_decode_options(
+                            dict,
+                            color_info.components,
+                            color_info.name,
+                            &mut None,
+                        ),
                     )
                     .ok()
                     .map(|image| image.data)
@@ -3622,7 +3801,7 @@ pub(super) fn decode_inline_image_data(
                     None
                 }
             } else if bits_per_component > 0 {
-                Some(apply_predictor_from_parms(decoded, dict, width).0)
+                Some(apply_predictor_from_parms(decoded, dict, width, &mut None).0)
             } else {
                 Some(decoded)
             }
@@ -3803,10 +3982,70 @@ pub(super) fn remap_text_bytes_to_cids(bytes: &[u8], cmap: &CMap) -> Option<Vec<
         return None;
     }
 
+    // With explicit codespace ranges, decode source codes by width instead of
+    // guessing via hit ratios (pdf.js src/core/cmap.js reads codespace ranges
+    // the same way).
+    if !cmap.codespace_ranges().is_empty() {
+        let min_len = cmap
+            .codespace_ranges()
+            .iter()
+            .map(|r| r.0 as usize)
+            .min()
+            .unwrap_or(1)
+            .clamp(1, 2);
+
+        let mut codes = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            let mut matched = None;
+            for &(len, lo, hi) in cmap.codespace_ranges() {
+                if len != 1 {
+                    continue;
+                }
+                let code = bytes[i] as u16;
+                if (lo..=hi).contains(&code) {
+                    matched = Some((1usize, code));
+                    break;
+                }
+            }
+            if matched.is_none() && i + 1 < bytes.len() {
+                let code = u16::from_be_bytes([bytes[i], bytes[i + 1]]);
+                for &(len, lo, hi) in cmap.codespace_ranges() {
+                    if len == 2 && (lo..=hi).contains(&code) {
+                        matched = Some((2usize, code));
+                        break;
+                    }
+                }
+            }
+
+            let (len, code) = match matched {
+                Some(m) => m,
+                // No range matched: fall back to the shortest declared width
+                // so bytes aren't silently merged or split.
+                None if min_len == 2 && i + 1 < bytes.len() => {
+                    (2, u16::from_be_bytes([bytes[i], bytes[i + 1]]))
+                }
+                None => (1, bytes[i] as u16),
+            };
+            codes.push(code);
+            i += len;
+        }
+
+        if codes.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(codes.len() * 2);
+        for code in codes {
+            let cid = cmap.lookup_cid(code).unwrap_or(code);
+            out.extend_from_slice(&cid.to_be_bytes());
+        }
+        return Some(out);
+    }
+
     let one_byte_codes: Vec<u16> = bytes.iter().map(|&b| b as u16).collect();
     let one_byte_hits = one_byte_codes
         .iter()
-        .filter(|&&code| cmap.to_unicode(code).is_some())
+        .filter(|&&code| cmap.lookup_cid(code).is_some())
         .count();
 
     let mut best_codes = one_byte_codes;
@@ -3819,7 +4058,7 @@ pub(super) fn remap_text_bytes_to_cids(bytes: &[u8], cmap: &CMap) -> Option<Vec<
             .collect();
         let two_byte_hits = two_byte_codes
             .iter()
-            .filter(|&&code| cmap.to_unicode(code).is_some())
+            .filter(|&&code| cmap.lookup_cid(code).is_some())
             .count();
         let two_byte_ratio = two_byte_hits as f64 / two_byte_codes.len() as f64;
 
@@ -3835,16 +4074,14 @@ pub(super) fn remap_text_bytes_to_cids(bytes: &[u8], cmap: &CMap) -> Option<Vec<
 
     if best_codes
         .iter()
-        .all(|&code| cmap.to_unicode(code).is_none())
+        .all(|&code| cmap.lookup_cid(code).is_none())
     {
         return None;
     }
 
     let mut out = Vec::with_capacity(best_codes.len() * 2);
     for &code in &best_codes {
-        // CMap::parse stores destinations as chars; the numeric value IS the
-        // CID (parse_hex_unicode preserves it for <xxxx> destinations).
-        let cid = cmap.to_unicode(code).map(|ch| ch as u16).unwrap_or(code);
+        let cid = cmap.lookup_cid(code).unwrap_or(code);
         out.extend_from_slice(&cid.to_be_bytes());
     }
     Some(out)
@@ -3927,13 +4164,16 @@ pub(super) fn decode_ccitt(
     dict: &HashMap<String, PDFObject>,
     width: u32,
     height: u32,
+    resolver: &mut Option<&mut dyn PageResolver>,
 ) -> Option<Vec<u8>> {
     use hayro_ccitt::{self, DecodeSettings, EncodingMode};
-    let parms = ccitt_decode_parms(dict);
-    let k = num_in(parms, "K").unwrap_or(0);
-    let columns = num_in(parms, "Columns").unwrap_or(width as i64) as u32;
-    let end_of_block = bool_in(parms, "EndOfBlock").unwrap_or(true);
-    let mut rows = num_in(parms, "Rows").unwrap_or(height as i64) as u32;
+    let parms = ccitt_decode_parms(dict, resolver);
+    let k = num_in(parms.as_ref(), "K").unwrap_or(0);
+    let columns = num_in(parms.as_ref(), "Columns")
+        .unwrap_or(width as i64)
+        .max(0) as u32;
+    let end_of_block = bool_in(parms.as_ref(), "EndOfBlock").unwrap_or(true);
+    let mut rows = num_in(parms.as_ref(), "Rows").unwrap_or(height as i64) as u32;
     if end_of_block {
         rows = u32::MAX;
     }
@@ -3941,8 +4181,8 @@ pub(super) fn decode_ccitt(
         columns,
         rows,
         end_of_block,
-        end_of_line: bool_in(parms, "EndOfLine").unwrap_or(false),
-        rows_are_byte_aligned: bool_in(parms, "EncodedByteAlign").unwrap_or(false),
+        end_of_line: bool_in(parms.as_ref(), "EndOfLine").unwrap_or(false),
+        rows_are_byte_aligned: bool_in(parms.as_ref(), "EncodedByteAlign").unwrap_or(false),
         encoding: if k < 0 {
             EncodingMode::Group4
         } else if k > 0 {
@@ -3950,7 +4190,7 @@ pub(super) fn decode_ccitt(
         } else {
             EncodingMode::Group3_1D
         },
-        invert_black: bool_in(parms, "BlackIs1").unwrap_or(false),
+        invert_black: bool_in(parms.as_ref(), "BlackIs1").unwrap_or(false),
     };
     let mut sink = BitmapSink::new();
     let _ = hayro_ccitt::decode(data, &mut sink, &settings);
@@ -4109,14 +4349,20 @@ pub(super) fn resolve_jbig2_globals_from_dict(
 }
 
 #[cfg(feature = "hayro-ccitt")]
-pub(super) fn ccitt_decode_parms(dict: &HashMap<String, PDFObject>) -> Option<&PDFObject> {
+pub(super) fn ccitt_decode_parms(
+    dict: &HashMap<String, PDFObject>,
+    resolver: &mut Option<&mut dyn PageResolver>,
+) -> Option<PDFObject> {
     let decode_parms = dict.get("DecodeParms").or_else(|| dict.get("DP"))?;
     match decode_parms {
-        PDFObject::Dictionary(_) => Some(decode_parms),
+        PDFObject::Dictionary(_) => Some(decode_parms.clone()),
+        PDFObject::Ref(_) => resolve_object_clone(decode_parms.clone(), resolver),
         PDFObject::Array(parms) => {
             let index = ccitt_filter_index(dict.get("Filter").or_else(|| dict.get("F")))?;
             parms.get(index).and_then(|item| match item.as_ref() {
-                PDFObject::Dictionary(_) => Some(item.as_ref()),
+                PDFObject::Dictionary(_) | PDFObject::Ref(_) => {
+                    resolve_object_clone(item.as_ref().clone(), resolver)
+                }
                 _ => None,
             })
         }
@@ -4326,6 +4572,10 @@ impl<'a, D: Device> RenderingContext<'a, D> {
             }
         }
 
+        self.dispatch_operation(op)
+    }
+
+    fn dispatch_operation(&mut self, op: &Operation) -> PDFResult<()> {
         match op.op {
             // Graphics state operators
             OpCode::Save => self.save()?,

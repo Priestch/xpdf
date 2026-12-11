@@ -21,10 +21,14 @@ impl<'a, D: Device> RenderingContext<'a, D> {
 
     // === Text Operators ===
     pub(super) fn show_text(&mut self, args: &[crate::core::parser::PDFObject]) -> PDFResult<()> {
-        if !self.in_text_object {
-            return Err(PDFError::content_stream_error(
-                "Tj operator outside text object".to_string(),
-            ));
+        // Tj outside BT/ET is NOT an error: pdf.js's evaluator has no
+        // in-text-object gate for showText (src/core/evaluator.js — it checks
+        // only that a font is set). The BT-less Tj only became reachable here
+        // once invalid path ops stopped aborting the stream (pdf.js
+        // MAX_INVALID_PATH_OPS port, pdfbox/3686 et al).
+        if !self.in_text_object && self.current_state().font_name.is_none() {
+            // No font outside a text object: nothing sensible to draw.
+            return Ok(());
         }
 
         if args.len() < 1 {
@@ -250,10 +254,10 @@ impl<'a, D: Device> RenderingContext<'a, D> {
     ) -> PDFResult<()> {
         // TJ operator - array of strings and numbers for individual glyph positioning
         // Strings are rendered text, numbers are negative adjustments (in 1/1000 em units)
-        if !self.in_text_object {
-            return Err(PDFError::content_stream_error(
-                "TJ operator outside text object".to_string(),
-            ));
+        // Same lenient outside-BT rule as show_text (pdf.js showSpacedText has no
+        // text-object gate either).
+        if !self.in_text_object && self.current_state().font_name.is_none() {
+            return Ok(());
         }
 
         if args.len() < 1 {

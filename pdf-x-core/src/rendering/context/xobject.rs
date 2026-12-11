@@ -93,32 +93,41 @@ impl<'a, D: Device> RenderingContext<'a, D> {
         // PDFium also treats image dictionaries without ColorSpace as image masks.
         let is_image_mask = xobject_dict
             .get("ImageMask")
-            .and_then(|v| match v {
-                PDFObject::Boolean(b) => Some(*b),
-                _ => None,
-            })
+            .and_then(|v| resolver.resolve_if_ref(v).ok())
+            .and_then(|v| v.as_boolean())
             .unwrap_or(false)
             || (!xobject_dict.contains_key("ColorSpace")
                 && !filter_contains_any(xobject_dict.get("Filter"), &["JPXDecode"]));
 
-        // Extract image properties
-        let width = match xobject_dict.get("Width") {
-            Some(PDFObject::Number(w)) => *w as u32,
+        // Extract image properties (Width/Height/BitsPerComponent may be indirect Refs,
+        // e.g. pdfjs issue15492 `/Height 5 0 R`).
+        let width = match xobject_dict
+            .get("Width")
+            .and_then(|v| resolver.resolve_if_ref(v).ok())
+            .and_then(|v| v.as_number())
+        {
+            Some(w) => w as u32,
             _ => return Ok(()),
         };
 
-        let height = match xobject_dict.get("Height") {
-            Some(PDFObject::Number(h)) => *h as u32,
+        let height = match xobject_dict
+            .get("Height")
+            .and_then(|v| resolver.resolve_if_ref(v).ok())
+            .and_then(|v| v.as_number())
+        {
+            Some(h) => h as u32,
             _ => return Ok(()),
         };
 
         let bits_per_component = if is_image_mask {
             1 // Image masks are always 1 bpc
         } else {
-            match xobject_dict.get("BitsPerComponent") {
-                Some(PDFObject::Number(b)) => *b as u8,
-                _ => 8,
-            }
+            xobject_dict
+                .get("BitsPerComponent")
+                .and_then(|v| resolver.resolve_if_ref(v).ok())
+                .and_then(|v| v.as_number())
+                .map(|b| b as u8)
+                .unwrap_or(8)
         };
 
         let color_info = {
@@ -150,8 +159,14 @@ impl<'a, D: Device> RenderingContext<'a, D> {
                             "FlateDecode" | "Fl" => {
                                 let decoded = decode::decode_flate(image_data)
                                     .unwrap_or_else(|_| image_data.clone());
-                                let (decoded, predictor_bpc) =
-                                    apply_predictor_from_parms(decoded, xobject_dict, width);
+                                let mut resolver = self.resolver.take();
+                                let (decoded, predictor_bpc) = apply_predictor_from_parms(
+                                    decoded,
+                                    xobject_dict,
+                                    width,
+                                    &mut resolver,
+                                );
+                                self.resolver = resolver;
                                 (
                                     decoded,
                                     width,
@@ -168,8 +183,14 @@ impl<'a, D: Device> RenderingContext<'a, D> {
                             "LZWDecode" | "LZW" => {
                                 let decoded = decode::decode_lzw(image_data)
                                     .unwrap_or_else(|_| image_data.clone());
-                                let (decoded, predictor_bpc) =
-                                    apply_predictor_from_parms(decoded, xobject_dict, width);
+                                let mut resolver = self.resolver.take();
+                                let (decoded, predictor_bpc) = apply_predictor_from_parms(
+                                    decoded,
+                                    xobject_dict,
+                                    width,
+                                    &mut resolver,
+                                );
+                                self.resolver = resolver;
                                 (
                                     decoded,
                                     width,
@@ -197,13 +218,20 @@ impl<'a, D: Device> RenderingContext<'a, D> {
                                 // JPEG data - decode it using zune-jpeg
                                 #[cfg(feature = "jpeg-decoding")]
                                 {
-                                    match crate::core::image::ImageDecoder::decode_pdf_jpeg(
-                                        image_data,
-                                        jpeg_decode_options(
+                                    let jpeg_options = {
+                                        let mut resolver = self.resolver.take();
+                                        let opts = jpeg_decode_options(
                                             xobject_dict,
                                             color_info.components,
                                             color_info.name,
-                                        ),
+                                            &mut resolver,
+                                        );
+                                        self.resolver = resolver;
+                                        opts
+                                    };
+                                    match crate::core::image::ImageDecoder::decode_pdf_jpeg(
+                                        image_data,
+                                        jpeg_options,
                                     ) {
                                         Ok(decoded) => {
                                             // Use decoded image's metadata since JPEG decoder knows best
@@ -240,7 +268,16 @@ impl<'a, D: Device> RenderingContext<'a, D> {
                             "CCITTFaxDecode" | "CCF" => {
                                 #[cfg(feature = "hayro-ccitt")]
                                 {
-                                    match decode_ccitt(image_data, xobject_dict, width, height) {
+                                    let mut resolver = self.resolver.take();
+                                    let decoded_ccitt = decode_ccitt(
+                                        image_data,
+                                        xobject_dict,
+                                        width,
+                                        height,
+                                        &mut resolver,
+                                    );
+                                    self.resolver = resolver;
+                                    match decoded_ccitt {
                                         Some(data) => (data, width, height, 1, false),
                                         None => (
                                             image_data.clone(),
@@ -357,13 +394,20 @@ impl<'a, D: Device> RenderingContext<'a, D> {
                         if filter_names.contains(&"DCTDecode") || filter_names.contains(&"DCT") {
                             #[cfg(feature = "jpeg-decoding")]
                             {
-                                match crate::core::image::ImageDecoder::decode_pdf_jpeg(
-                                    &decoded,
-                                    jpeg_decode_options(
+                                let jpeg_options = {
+                                    let mut resolver = self.resolver.take();
+                                    let opts = jpeg_decode_options(
                                         xobject_dict,
                                         color_info.components,
                                         color_info.name,
-                                    ),
+                                        &mut resolver,
+                                    );
+                                    self.resolver = resolver;
+                                    opts
+                                };
+                                match crate::core::image::ImageDecoder::decode_pdf_jpeg(
+                                    &decoded,
+                                    jpeg_options,
                                 ) {
                                     Ok(img) => (
                                         img.data,
@@ -386,7 +430,16 @@ impl<'a, D: Device> RenderingContext<'a, D> {
                         {
                             #[cfg(feature = "hayro-ccitt")]
                             {
-                                match decode_ccitt(&decoded, xobject_dict, width, height) {
+                                let mut resolver = self.resolver.take();
+                                let decoded_ccitt = decode_ccitt(
+                                    &decoded,
+                                    xobject_dict,
+                                    width,
+                                    height,
+                                    &mut resolver,
+                                );
+                                self.resolver = resolver;
+                                match decoded_ccitt {
                                     Some(data) => (data, width, height, 1, false),
                                     None => (decoded, width, height, bits_per_component, has_alpha),
                                 }
@@ -434,8 +487,14 @@ impl<'a, D: Device> RenderingContext<'a, D> {
                             }
                         } else {
                             // Apply PNG predictor from DecodeParms if present.
-                            let (decoded, predictor_bpc) =
-                                apply_predictor_from_parms(decoded, xobject_dict, width);
+                            let mut resolver = self.resolver.take();
+                            let (decoded, predictor_bpc) = apply_predictor_from_parms(
+                                decoded,
+                                xobject_dict,
+                                width,
+                                &mut resolver,
+                            );
+                            self.resolver = resolver;
                             (
                                 decoded,
                                 width,

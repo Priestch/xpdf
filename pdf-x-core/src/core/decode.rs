@@ -54,6 +54,10 @@ pub fn decode_flate_with_budget(
 ) -> PDFResult<Vec<u8>> {
     use flate2::read::DeflateDecoder;
 
+    if compressed_data.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let limit = budget.decompression_limit(compressed_data.len());
     let decode_limited = |mut reader: Box<dyn Read>| -> std::io::Result<Vec<u8>> {
         let mut output = Vec::new();
@@ -92,6 +96,16 @@ pub fn decode_flate_with_budget(
                     }
                     if !recovered.is_empty() {
                         return Ok(recovered);
+                    }
+                    // Header-only zlib stream (e.g. `[0x78, 0x9c]`, pdfjs
+                    // issue13794 p2): valid CMF/FLG pair but no deflate data
+                    // decodes to nothing. Treat as empty instead of an error.
+                    if (2..=6).contains(&compressed_data.len())
+                        && (compressed_data[0] & 0x0F) == 8
+                        && (compressed_data[0] >> 4) <= 7
+                        && u16::from_be_bytes([compressed_data[0], compressed_data[1]]) % 31 == 0
+                    {
+                        return Ok(Vec::new());
                     }
                 }
                 Err(PDFError::Generic(format!(
@@ -394,31 +408,30 @@ pub fn decode_stream(data: &[u8], filter_name: Option<&str>) -> PDFResult<Vec<u8
 /// # Returns
 /// The decoded binary data
 pub fn decode_ascii_hex(data: &[u8]) -> PDFResult<Vec<u8>> {
-    let mut result = Vec::new();
-    let mut hex_buffer = String::new();
+    let mut result = Vec::with_capacity(data.len() / 2);
+    let mut hi: Option<u8> = None;
 
-    for &byte in data {
-        let ch = byte as char;
-        if ch.is_ascii_hexdigit() {
-            hex_buffer.push(ch);
-            if hex_buffer.len() == 2 {
-                if let Ok(byte_val) = u8::from_str_radix(&hex_buffer, 16) {
-                    result.push(byte_val);
-                }
-                hex_buffer.clear();
-            }
-        } else if ch == '>' {
-            // End marker
+    for &b in data {
+        if b == b'>' {
+            // EOD marker
             break;
         }
-        // Ignore other whitespace
+        let nibble = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            // Skip whitespace and any other non-hex byte
+            _ => continue,
+        };
+        match hi.take() {
+            Some(h) => result.push((h << 4) | nibble),
+            None => hi = Some(nibble),
+        }
     }
 
     // Handle odd number of hex digits (implicit trailing 0)
-    if !hex_buffer.is_empty() {
-        if let Ok(byte_val) = u8::from_str_radix(&format!("{}0", hex_buffer), 16) {
-            result.push(byte_val);
-        }
+    if let Some(h) = hi {
+        result.push(h << 4);
     }
 
     Ok(result)
@@ -797,6 +810,22 @@ mod tests {
     }
 
     #[test]
+    fn test_decode_ascii_hex_fast_paths() {
+        // Whitespace (space, CR, LF, tab) between digits is skipped.
+        assert_eq!(decode_ascii_hex(b"4\n8\r6\t5 6C6C6F").unwrap(), b"Hello");
+
+        // Odd trailing nibble is padded with an implicit 0:
+        // "4 8 6 5 6 C 6 C 6 F 4>" -> 48 65 6C 6C 6F 40
+        assert_eq!(
+            decode_ascii_hex(b"4 8 6 5 6 C 6 C 6 F 4>").unwrap(),
+            b"Hello\x40"
+        );
+
+        // '>' EOD marker: bytes after it are ignored entirely.
+        assert_eq!(decode_ascii_hex(b"4865zzzz6C6C6F>6C6C").unwrap(), b"Hello");
+    }
+
+    #[test]
     fn test_decode_ascii85_simple() {
         // ASCII85: "87cURD" = "Hell" (4 bytes)
         // "Hello" encodes to "87cURDZBb;" (9 chars for 5 bytes)
@@ -877,6 +906,14 @@ mod tests {
                 .contains("Why Use Password Protection"),
             "body text present after full decode"
         );
+    }
+
+    #[test]
+    fn test_decode_flate_header_only_empty_stream() {
+        // pdfjs issue13794 p2: a stream containing only the zlib header
+        // (valid CMF/FLG, no deflate blocks) decodes to empty, not an error.
+        assert_eq!(decode_flate(&[0x78, 0x9c]).unwrap(), Vec::<u8>::new());
+        assert_eq!(decode_flate(&[]).unwrap(), Vec::<u8>::new());
     }
 
     #[test]

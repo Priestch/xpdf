@@ -652,11 +652,6 @@ pub struct StoredFont {
     gid_glyph_cache: HashMap<u16, Option<tiny_skia::Path>>,
     /// Render composite text bytes as raw big-endian CIDs/GIDs.
     raw_cid_codes: bool,
-    /// True when the "TrueType" data is actually OpenType/CFF (OTTO sfnt).
-    /// CIDFontType2 identity GID=CID logic then yields wrong glyphs — the
-    /// font's cmap must mediate (pdf.js bug 1186827: OTTO under
-    /// CIDFontType2 keeps the cmap-based TrueType route).
-    is_opentype_cff: bool,
     /// Whether raw CID text uses vertical writing metrics.
     cid_vertical: bool,
     /// Default vertical metrics from `/DW2`: (v1, w1).
@@ -706,7 +701,6 @@ impl StoredFont {
                 cid_glyph_cache: HashMap::new(),
                 gid_glyph_cache: HashMap::new(),
                 raw_cid_codes: false,
-                is_opentype_cff: false,
                 cid_vertical: false,
                 cid_dw2: (880.0, -1000.0),
                 cid_widths2: HashMap::new(),
@@ -736,7 +730,6 @@ impl StoredFont {
             let face = ttf_parser::Face::parse(static_slice, 0)
                 .map_err(|e| format!("Failed to parse font with ttf_parser: {:?}", e))?;
 
-            let is_opentype_cff = static_slice.get(0..4) == Some(b"OTTO");
             Ok(StoredFont {
                 _data: arc_data,
                 font_type: FontType::TrueType { face, buzz_face },
@@ -747,7 +740,6 @@ impl StoredFont {
                 cid_glyph_cache: HashMap::new(),
                 gid_glyph_cache: HashMap::new(),
                 raw_cid_codes: false,
-                is_opentype_cff,
                 cid_vertical: false,
                 cid_dw2: (880.0, -1000.0),
                 cid_widths2: HashMap::new(),
@@ -805,10 +797,16 @@ impl StoredFont {
     }
 
     /// Whether this font should be rendered from raw two-byte CIDs.
+    ///
+    /// Holds for OTTO/CFF (CFF-in-sfnt) programs too: composite glyph
+    /// selection is `CIDToGidMap[cid] ?? cid` and the resulting GID indexes
+    /// the CFF charstrings directly — the font's cmap never mediates.
+    /// Source: pdf.js fonts.js composite branch of the CIDFontType2 glyph
+    /// mapping (bug 1186827, upstream fix 0a024b505).
     pub fn uses_raw_cid_codes(&self) -> bool {
         match &self.font_type {
             FontType::Type1 { font } => self.raw_cid_codes || font.is_cid_cff(),
-            FontType::TrueType { .. } => self.raw_cid_codes && !self.is_opentype_cff,
+            FontType::TrueType { .. } => self.raw_cid_codes,
         }
     }
 
@@ -869,12 +867,16 @@ impl StoredFont {
         }
     }
 
-    fn cid_to_gid(&self, cid: u16) -> u16 {
-        self.cid_to_gid_map
-            .as_ref()
-            .and_then(|map| map.get(cid as usize).copied())
-            .or_else(|| self.native_cid_to_gid(cid))
-            .unwrap_or(cid)
+    fn cid_to_gid(&self, cid: u16) -> Option<u16> {
+        match self.cid_to_gid_map.as_ref() {
+            // Stream map present: a missing or zero entry is a missing
+            // glyph — pdf.js `readCidToGidMap` leaves those unmapped instead
+            // of falling back to GID = CID.
+            Some(map) => map.get(cid as usize).copied().filter(|&g| g != 0),
+            // Default identity map: GID = CID, with the FreeType charmap as
+            // a rescue for non-identity fonts that ship no explicit map.
+            None => self.native_cid_to_gid(cid).or(Some(cid)),
+        }
     }
 
     #[cfg(feature = "native-freetype")]
@@ -944,7 +946,7 @@ impl StoredFont {
                 // TT CIDFonts such as Gargi under Identity-H.
                 // Reference: PDF 32000-1:2008 §9.7.4.2 (CIDToGIDMap default Identity).
                 let gid = if self.raw_cid_codes {
-                    self.cid_to_gid(cid)
+                    self.cid_to_gid(cid)?
                 } else {
                     self.cid_to_gid_map
                         .as_ref()
@@ -2746,15 +2748,35 @@ impl<'a> Device for SkiaDevice<'a> {
         paint: &Paint,
         stroke_props: &StrokeProps,
     ) -> PDFResult<()> {
-        self.draw_path(mode, paint, stroke_props)
+        // tiny-skia's scan converter can hit debug asserts on degenerate
+        // stroked geometry (pdfbox/4778's fuzzed paths); a panic here would
+        // kill the whole page render. pdf.js's canvas never crashes on
+        // content — skip the pathological draw instead.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.draw_path(mode, paint, stroke_props)
+        }))
+        .unwrap_or_else(|_| {
+            eprintln!("warning: skipping pathological path draw (scan converter)");
+            Ok(())
+        })
     }
 
     fn clip_path(&mut self, rule: FillRule) -> PDFResult<()> {
-        self.clip_path(rule)
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.clip_path(rule)))
+            .unwrap_or_else(|_| {
+                eprintln!("warning: skipping pathological clip path (scan converter)");
+                Ok(())
+            })
     }
 
     fn clip_stroke_path(&mut self, stroke_props: &StrokeProps) -> PDFResult<()> {
-        self.clip_stroke_path(stroke_props)
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.clip_stroke_path(stroke_props)
+        }))
+        .unwrap_or_else(|_| {
+            eprintln!("warning: skipping pathological stroke clip (scan converter)");
+            Ok(())
+        })
     }
 
     fn save_state(&mut self) {

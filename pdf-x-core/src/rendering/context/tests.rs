@@ -1000,3 +1000,241 @@ fn indexed_image_decode_inverts_palette_indices() {
         vec![255, 252, 0]
     );
 }
+
+#[test]
+fn indexed_color_space_truncates_and_rejects_out_of_range() {
+    // PDFium CPDF_IndexedCS::GetRGB (core/fpdfapi/page/cpdf_indexedcs.cpp:80-99):
+    // truncate toward zero; indices outside [0, hival] or past the lookup
+    // table are rejected (0xFFFFFFFF → no paint). Palette: entry i =
+    // (i*32, 255-i*32, i*16).
+    let lookup: Vec<u8> = (0u8..=7)
+        .flat_map(|i| [i * 32, 255 - i * 32, i * 16])
+        .collect();
+    let color_space = PDFObject::Array(smallvec![
+        Box::new(PDFObject::Name("Indexed".to_string())),
+        Box::new(PDFObject::Name("DeviceRGB".to_string())),
+        Box::new(PDFObject::Number(7.0)),
+        Box::new(PDFObject::String(lookup.clone())),
+    ]);
+    let mut resolver_impl = TestResolver::new(HashMap::new());
+    let mut resolver: Option<&mut dyn PageResolver> = Some(&mut resolver_impl);
+
+    let entry = |i: usize| {
+        Color::RGB(
+            lookup[i * 3] as f64 / 255.0,
+            lookup[i * 3 + 1] as f64 / 255.0,
+            lookup[i * 3 + 2] as f64 / 255.0,
+        )
+    };
+    // Negative and > hival indices are rejected, never clamped.
+    assert!(
+        color_from_color_space(&color_space, &[PDFObject::Number(-17.0)], &mut resolver).is_none()
+    );
+    // trunc(6.5) = 6.
+    let high = color_from_color_space(&color_space, &[PDFObject::Number(6.5)], &mut resolver)
+        .expect("6.5 truncates to 6");
+    assert_eq!(high, entry(6));
+    assert!(
+        color_from_color_space(&color_space, &[PDFObject::Number(17.0)], &mut resolver).is_none()
+    );
+    let zero = color_from_color_space(&color_space, &[PDFObject::Number(0.0)], &mut resolver)
+        .expect("0 is a valid index");
+    assert_eq!(zero, entry(0));
+    let seven = color_from_color_space(&color_space, &[PDFObject::Number(7.0)], &mut resolver)
+        .expect("hival itself is valid");
+    assert_eq!(seven, entry(7));
+
+    let initial = initial_color_for_color_space(Some(color_space.clone()), &mut resolver)
+        .expect("Indexed initial color resolves via lookup index 0");
+    assert_eq!(initial, entry(0));
+}
+
+/// Indirect `/DecodeParms 17 0 R` must resolve before reading predictor or
+/// CCITT parameters (ISO 32000-1 §7.4.7 allows refs on /DecodeParms itself
+/// and on elements of its array).
+#[test]
+#[cfg(feature = "hayro-ccitt")]
+fn indirect_decode_parms_predictor_and_ccitt() {
+    // Two rows of 2 gray bytes, PNG Up predictor applied to row 2.
+    let raw: Vec<u8> = vec![
+        2, 10, 20, // row 1: filter 2 (Up), deltas from row 0 (all zeros)
+        2, 5, 5, // row 2: adds 5 to each byte of row 1
+    ];
+    let dict = HashMap::from([
+        (
+            "Filter".to_string(),
+            PDFObject::Name("FlateDecode".to_string()),
+        ),
+        ("DecodeParms".to_string(), PDFObject::Ref(Ref::new(17, 0))),
+        ("Width".to_string(), PDFObject::Number(2.0)),
+        ("Height".to_string(), PDFObject::Number(2.0)),
+    ]);
+    let parms = PDFObject::Dictionary(HashMap::from([
+        ("Predictor".to_string(), PDFObject::Number(12.0)),
+        ("Colors".to_string(), PDFObject::Number(1.0)),
+        ("BitsPerComponent".to_string(), PDFObject::Number(8.0)),
+        ("Columns".to_string(), PDFObject::Number(2.0)),
+    ]));
+    let mut resolver_impl = TestResolver::new(HashMap::from([((17, 0), parms)]));
+    let mut resolver: Option<&mut dyn PageResolver> = Some(&mut resolver_impl);
+
+    let (decoded, predictor_bpc) = apply_predictor_from_parms(raw, &dict, 2, &mut resolver);
+    assert_eq!(
+        decoded,
+        vec![10, 20, 15, 25],
+        "indirect /DecodeParms must feed the PNG Up predictor"
+    );
+    assert_eq!(predictor_bpc, Some(8));
+
+    // CCITT with indirect /DecodeParms 12 0 R (/K -1 Group4, 2x1).
+    let ccitt_dict = HashMap::from([
+        (
+            "Filter".to_string(),
+            PDFObject::Name("CCITTFaxDecode".to_string()),
+        ),
+        ("DecodeParms".to_string(), PDFObject::Ref(Ref::new(12, 0))),
+        ("Width".to_string(), PDFObject::Number(2.0)),
+        ("Height".to_string(), PDFObject::Number(1.0)),
+    ]);
+    let ccitt_parms = PDFObject::Dictionary(HashMap::from([
+        ("K".to_string(), PDFObject::Number(-1.0)),
+        ("Columns".to_string(), PDFObject::Number(2.0)),
+        ("Rows".to_string(), PDFObject::Number(1.0)),
+    ]));
+    let mut resolver_impl = TestResolver::new(HashMap::from([((12, 0), ccitt_parms)]));
+    let mut resolver: Option<&mut dyn PageResolver> = Some(&mut resolver_impl);
+
+    let parms = ccitt_decode_parms(&ccitt_dict, &mut resolver)
+        .expect("indirect /DecodeParms must resolve for CCITT");
+    let (k, columns) = match &parms {
+        PDFObject::Dictionary(d) => {
+            let g = |key: &str| -> Option<i64> {
+                d.get(key).and_then(|v| v.as_number()).map(|n| n as i64)
+            };
+            (g("K"), g("Columns"))
+        }
+        _ => (None, None),
+    };
+    assert_eq!(k, Some(-1));
+    assert_eq!(columns, Some(2));
+
+    // A Group4 all-white 2x1 bitmap decodes to one white byte.
+    let data: &[u8] = &[0x80]; // single white run covering both columns
+    let out = decode_ccitt(data, &ccitt_dict, 2, 1, &mut resolver)
+        .expect("Group4 with indirect parms decodes");
+    assert!(!out.is_empty());
+}
+
+#[test]
+fn devicen_none_evaluates_tint_unlike_separation_none() {
+    // PDFium CPDF_SeparationCS (cpdf_colorspace.cpp:1110) suppresses output
+    // for /None; CPDF_DeviceNCS (1180-1222) still runs the tint transform,
+    // so DeviceN [/None] paints via its alternate space.
+    let separation_none = PDFObject::Array(smallvec![
+        Box::new(PDFObject::Name("Separation".to_string())),
+        Box::new(PDFObject::Name("None".to_string())),
+        Box::new(PDFObject::Name("DeviceGray".to_string())),
+        Box::new(PDFObject::Dictionary(HashMap::from([
+            ("FunctionType".to_string(), PDFObject::Number(2.0)),
+            (
+                "C0".to_string(),
+                PDFObject::Array(smallvec![Box::new(PDFObject::Number(0.0))]),
+            ),
+            (
+                "C1".to_string(),
+                PDFObject::Array(smallvec![Box::new(PDFObject::Number(1.0))]),
+            ),
+        ]))),
+    ]);
+    assert!(is_none_colorant(&separation_none));
+
+    let devicen_none = PDFObject::Array(smallvec![
+        Box::new(PDFObject::Name("DeviceN".to_string())),
+        Box::new(PDFObject::Array(smallvec![Box::new(PDFObject::Name(
+            "None".to_string()
+        ))])),
+        Box::new(PDFObject::Name("DeviceGray".to_string())),
+        Box::new(PDFObject::Dictionary(HashMap::from([
+            ("FunctionType".to_string(), PDFObject::Number(2.0)),
+            (
+                "C0".to_string(),
+                PDFObject::Array(smallvec![Box::new(PDFObject::Number(0.0))]),
+            ),
+            (
+                "C1".to_string(),
+                PDFObject::Array(smallvec![Box::new(PDFObject::Number(1.0))]),
+            ),
+        ]))),
+    ]);
+    assert!(!is_none_colorant(&devicen_none));
+
+    let mut resolver_impl = TestResolver::new(HashMap::new());
+    let mut resolver: Option<&mut dyn PageResolver> = Some(&mut resolver_impl);
+    let color = color_from_color_space(&devicen_none, &[PDFObject::Number(0.5)], &mut resolver)
+        .expect("DeviceN [/None] evaluates the tint transform");
+    // Type 2 lerp with C0=0, C1=1: tint 0.5 → gray 0.5.
+    assert_eq!(color, Color::Gray(0.5));
+
+    assert!(
+        color_from_color_space(&separation_none, &[PDFObject::Number(0.5)], &mut resolver)
+            .is_none()
+    );
+}
+
+#[test]
+fn type0_one_byte_identity_h_keeps_single_byte_codes() {
+    use crate::core::cmap::CMap;
+
+    let cmap_data = b"\
+/CMapName /OneByteIdentityH def
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+1 begincidrange
+<00> <FF> 0
+endcidrange
+";
+    let cmap = CMap::parse(cmap_data).unwrap();
+
+    // Even byte length must NOT be collapsed into one 2-byte code: the
+    // 1-byte codespace range forces per-byte decoding.
+    let out = remap_text_bytes_to_cids(&[0x00, 0x05], &cmap).expect("identity CMap remaps bytes");
+    assert_eq!(out, vec![0x00, 0x00, 0x00, 0x05]);
+}
+
+#[test]
+fn test_show_text_outside_text_object_is_not_fatal() {
+    // pdf.js's showText has no in-text-object gate (src/core/evaluator.js
+    // checks only that a font is set), and the MAX_INVALID_PATH_OPS port
+    // made BT-less Tj reachable (pdfbox/3686: content resumes after an
+    // invalid path op). No font outside BT → skip; a font set by Tf still
+    // renders — neither may error the stream.
+    let mut device = TestDevice::new(612.0, 792.0);
+    let mut ctx = RenderingContext::new(&mut device);
+
+    let op = Operation::new(OpCode::ShowText, vec![PDFObject::String(vec![b'A'])]);
+    ctx.process_operation(&op)
+        .expect("BT-less Tj without a font is skipped, not fatal");
+
+    let tf = Operation::new(OpCode::SetFont, vec![PDFObject::Name("F1".into()), PDFObject::Number(12.0)]);
+    ctx.process_operation(&tf).unwrap();
+    ctx.process_operation(&op)
+        .expect("BT-less Tj with a font renders leniently");
+}
+
+#[test]
+fn test_show_spaced_text_outside_text_object_is_not_fatal() {
+    let mut device = TestDevice::new(612.0, 792.0);
+    let mut ctx = RenderingContext::new(&mut device);
+
+    let op = Operation::new(
+        OpCode::ShowSpacedText,
+        vec![PDFObject::Array(
+            std::iter::once(Box::new(PDFObject::String(vec![b'A'])))
+                .chain(std::iter::once(Box::new(PDFObject::Number(-100.0))))
+                .collect(),
+        )],
+    );
+    ctx.process_operation(&op)
+        .expect("BT-less TJ without a font is skipped, not fatal");
+}

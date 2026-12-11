@@ -27,10 +27,7 @@ pdfjs/issue11230
 pdfjs/issue11678
 pdfjs/issue13132
 pdfjs/issue1536
-pdfjs/issue19484_1
-pdfjs/issue19484_2
 pdfjs/issue7303
 pdfjs/issue9105
 pdfjs/issue9418
 pdfjs/issue9462
-pdfjs/protectip

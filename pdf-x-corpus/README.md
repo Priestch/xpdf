@@ -248,15 +248,60 @@ white); caught by the full-corpus gate, corrected, both EOL shapes
 covered by unit tests. 2555 100% → 1.3% vs mutool, issue3903 16.8% →
 0.03% vs hayro.)
 
-(Fixed 2026-10-19: **OTTO/CFF fonts under CIDFontType2 used GID=CID**
-— pdfjs/bug1186827 embeds an OpenType/CFF (OTTO sfnt) font via
-/FontFile2 with Type0 /Identity-H; the spec-default identity
-CIDToGIDMap made pdf-x draw glyph #CID, but a CFF subset's GID order
-is arbitrary (TJ codes are Unicode code points here). Ported the pdf.js
-bug 1186827 heuristic (commit 0a024b505: OTTO under CIDFontType2 keeps
-the cmap-based TrueType route): StoredFont flags OTTO data and
-uses_raw_cid_codes then yields to cmap lookups. 17.3% → 12.7% vs
-hayro / 17.2% → 10.0% vs mutool; residue is glyph-AA on a tiny page.)
+(Fixed 2026-10-25: **OTTO/CFF under CIDFontType2 + stream /CIDToGIDMap
+never loaded** — pdfjs/bug1186827 embeds an OpenType/CFF (OTTO sfnt)
+font via /FontFile2 under Type0 /Identity-H **with an explicit
+/CIDToGIDMap stream** (dense 65536-entry, big-endian u16; here
+GID = CID − 31 for a renumbered subset). Two stacked defects: (1) a
+2026-10-19 attempt routed OTTO/CFF composites through cmap/Unicode
+shaping — wrong: pdf.js's composite glyph mapping is
+`cidToGidMap[cid] ?? cid`, the font's cmap never mediates (fonts.js
+`0a024b505` only keeps the sfnt *conversion* route). Reverted: OTTO
+composites now always use raw CID codes. (2) The /CIDToGIDMap *stream*
+was never decoded — `cid_to_gid_map` stayed None and the identity
+fallback drew glyph #CID. Now parsed per pdf.js `readCidToGidMap`
+(BE pairs, sparse; a missing/zero entry is a missing glyph, not
+GID=CID) and pushed via `set_font_cid_to_gid_map`. Full-corpus gate:
+25 snapshots shifted, all verified vs mutool — 18 improved (bug1186827
+12.2→2.9, issue19022 38.3→11.3, issue5334 21.2→5.0, issue5084
+10.0→1.5, issue8061 11.7→2.0), 7 unchanged within 0.3%; zero
+regressions.)
+
+(Fixed 2026-10-25: **V=4 encryption always treated as AES-128; short
+file keys never zero-padded** — pdfjs/issue19484_1/_2 are R=4/V=4
+with /CF /StdCF /CFM /V2 (**RC4**, not AESV2!) and a 40-bit key.
+pdf-x's `algorithm()` mapped (V4,R4)→AES128 unconditionally, so
+"object key = md5(…)[..10]" tripped the 16-byte assert. Two-part fix
+per pdf.js `CipherTransformFactory`: (1) the cipher now comes from the
+crypt filters (/CF + /StmF, /StrF → /CFM: V2→RC4, AESV2→AES128,
+AESV3→AES256; V=5 always AES-256, bug 2046659); (2) V=4 file keys
+< 16 bytes are zero-padded to 16 before object-key derivation
+(undocumented Acrobat behavior, upstream 4f25d7f6c). Both files now
+open/render (their page text literally documents the scheme and the
+key 0x0446615747, matching an independent Python re-derivation).
+Side effect: protectip.pdf (V=4 encryption) now opens and renders
+(2.0–2.2% vs mutool, text-AA level) — un-ignored. issue1536 /
+issue7303 / pdfbox3798 also survive `open` now but still fail at
+render (original parse symptoms persist in content streams); they
+stay ignored.)
+
+(Fixed 2026-12-11: **fuzzed streams: BT-less Tj/TJ, null operands,
+wrong-typed numbers, scan-converter panics** — continuing past invalid
+path ops (pdf.js MAX_INVALID_PATH_OPS, issue14917/bug1443140) made
+three pdfbox fuzz files render further than ever before, and the new
+paths hit hard errors where pdf.js tolerates: pdfbox/3686 `Tj` outside
+BT/ET (showText/showSpacedText have no text-object gate in
+evaluator.js — only a font check, `ensureStateFont`), pdfbox/3755
+`TJ null` and fuzzed `TD /F8 1` (the preprocessor drops null operands —
+evaluator.js `if (obj !== null)` → zero-arg op → "Skipping command";
+JS coerces wrong-typed numbers to NaN and the draw silently no-ops —
+extract_number now returns NaN for non-number operands), pdfbox/4778
+degenerate stroked geometry tripping tiny-skia's scan-converter debug
+assert (contained at the Device boundary with catch_unwind → skip the
+pathological draw; pdf.js's canvas never crashes on content). All
+three now render to completion — the old goldens had captured the
+early-abort renders, so they are re-arbitrated and regenerated vs
+mutool.)
 
 (Fixed 2026-12-09: **V=2 unsigned /P bit pattern broke key derivation —
 corpus/0000325** — the /Encrypt /P field is a signed 32-bit int, but this
@@ -282,17 +327,7 @@ undecrypted-ciphertext stream hit this; `pdf-inspect operators` hung at
 class. Fixed likewise + a generalized progress guarantee in
 get_command (empty buffer at a special char → consume it). Garbage
 4 KiB input now parses to EOF in 74 objects; unit tests cover both.)
-(Fixed 2026-12-09: **`{`/`}` lexed as zero-progress empty commands —
-evaluator hang** — pdf-x's lexer dispatch had no arm for the brace
-delimiters, so they fell into get_command whose loop exits immediately
-on special chars: an empty `Command("")` returned WITHOUT consuming the
-byte, and any read loop spun forever at the same position (0000325's
-undecrypted-ciphertext stream hit this; `pdf-inspect operators` hung at
-100% CPU, flat RSS). pdf.js's getObj has consuming arms for `{`/`}`
-(parser.js) and its `)` arm cites issue8061 for exactly this hang
-class. Fixed likewise + a generalized progress guarantee in
-get_command (empty buffer at a special char → consume it). Garbage
-4 KiB input now parses to EOF in 74 objects; unit tests cover both.)
+
 (Fixed 2026-10-18: **inline-image EI scanner truncated binary
 images** — two stacked defects, both fixed per pdf.js
 `Parser.findDefaultInlineStreamEnd` (issue11124): (1) a pdf-x-invented

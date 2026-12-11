@@ -12,6 +12,19 @@ pub(super) fn is_pattern_color_space(color_space: &PDFObject) -> bool {
     }
 }
 
+/// True if the (possibly indirect) color space is Indexed / [/Indexed ...].
+pub(super) fn is_indexed_color_space(
+    color_space: Option<&PDFObject>,
+    resolver: &mut Option<&mut dyn PageResolver>,
+) -> bool {
+    let resolved = color_space.and_then(|cs| resolve_object_clone(cs.clone(), resolver));
+    matches!(
+        resolved.as_ref(),
+        Some(PDFObject::Array(arr))
+            if matches!(arr.first().map(|v| v.as_ref()), Some(PDFObject::Name(n)) if n == "Indexed" || n == "I")
+    )
+}
+
 impl<'a, D: Device> RenderingContext<'a, D> {
     pub(super) fn set_stroke_gray(
         &mut self,
@@ -139,6 +152,10 @@ impl<'a, D: Device> RenderingContext<'a, D> {
     }
     pub(super) fn set_stroke_color_space(&mut self, args: &[PDFObject]) -> PDFResult<()> {
         self.stroke_color_space = self.resolve_color_space_arg(args)?;
+        self.current_state_mut().stroke_color_is_none = self
+            .stroke_color_space
+            .as_ref()
+            .is_some_and(is_none_colorant);
         // Leaving a Pattern stroke colour space clears any sticky stroke pattern.
         if !self
             .stroke_color_space
@@ -156,6 +173,8 @@ impl<'a, D: Device> RenderingContext<'a, D> {
     }
     pub(super) fn set_fill_color_space(&mut self, args: &[PDFObject]) -> PDFResult<()> {
         self.fill_color_space = self.resolve_color_space_arg(args)?;
+        self.current_state_mut().fill_color_is_none =
+            self.fill_color_space.as_ref().is_some_and(is_none_colorant);
         #[cfg(feature = "debug-logging")]
         eprintln!(
             "DEBUG: cs operator: args={args:?} -> fill_space={:?}",
@@ -181,6 +200,22 @@ impl<'a, D: Device> RenderingContext<'a, D> {
             if is_pattern_color_space(&cs) {
                 return self.set_pattern_stroke(args);
             }
+            if !args.is_empty() && is_indexed_color_space(Some(&cs), &mut self.resolver) {
+                // PDFium CPDF_ColorState::SetColor (cpdf_colorstate.cpp:104-126):
+                // an out-of-range Indexed index yields 0xFFFFFFFF → paint nothing.
+                match self.color_from_current_space(args, Some(cs))? {
+                    Some(color) => {
+                        self.current_state_mut().stroke_color_is_none = false;
+                        self.pending_stroke_shading = None;
+                        self.current_state_mut().stroke_color = color;
+                    }
+                    None => {
+                        self.current_state_mut().stroke_color_is_none = true;
+                        self.pending_stroke_shading = None;
+                    }
+                }
+                return Ok(());
+            }
             // PDF spec §6.2.11: /None colorant produces no visible output.
             self.current_state_mut().stroke_color_is_none = is_none_colorant(&cs);
             if let Some(color) = self.color_from_current_space(args, Some(cs))? {
@@ -205,6 +240,24 @@ impl<'a, D: Device> RenderingContext<'a, D> {
             }
         }
         if let Some(cs) = self.fill_color_space.clone() {
+            if !args.is_empty() && is_indexed_color_space(Some(&cs), &mut self.resolver) {
+                // PDFium CPDF_ColorState::SetColor (cpdf_colorstate.cpp:104-126):
+                // an out-of-range Indexed index yields 0xFFFFFFFF → paint nothing.
+                match self.color_from_current_space(args, Some(cs))? {
+                    Some(color) => {
+                        self.current_state_mut().fill_color_is_none = false;
+                        self.pending_fill_shading = None;
+                        self.pending_fill_tiling = None;
+                        self.current_state_mut().fill_color = color;
+                    }
+                    None => {
+                        self.current_state_mut().fill_color_is_none = true;
+                        self.pending_fill_shading = None;
+                        self.pending_fill_tiling = None;
+                    }
+                }
+                return Ok(());
+            }
             // PDF spec §6.2.11: /None colorant produces no visible output.
             self.current_state_mut().fill_color_is_none = is_none_colorant(&cs);
             if let Some(color) = self.color_from_current_space(args, Some(cs))? {

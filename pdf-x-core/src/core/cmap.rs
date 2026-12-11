@@ -38,6 +38,10 @@ use rustc_hash::FxHashMap;
 pub struct CMap {
     /// CID → Unicode mappings
     mappings: FxHashMap<u16, char>,
+    /// Character code → CID mappings (Type0 /Encoding CMaps, pdf.js src/core/cmap.js)
+    cid_mappings: FxHashMap<u16, u16>,
+    /// (byte_len in 1..=2, lo, hi) source-code ranges from `begincodespacerange`
+    codespace_ranges: Vec<(u8, u16, u16)>,
 }
 
 impl CMap {
@@ -45,6 +49,8 @@ impl CMap {
     pub fn new() -> Self {
         CMap {
             mappings: FxHashMap::default(),
+            cid_mappings: FxHashMap::default(),
+            codespace_ranges: Vec::new(),
         }
     }
 
@@ -93,9 +99,149 @@ impl CMap {
                 let count = Self::parse_count(trimmed)?;
                 Self::parse_bfrange(&mut cmap, &mut lines, count)?;
             }
+            // Parse codespace ranges (Type0 /Encoding CMaps)
+            else if trimmed.ends_with("begincodespacerange") {
+                Self::parse_codespacerange(&mut cmap, &mut lines)?;
+            }
+            // Parse single-code CID mappings (Type0 /Encoding CMaps)
+            else if trimmed.ends_with("begincidchar") {
+                let count = Self::parse_count(trimmed)?;
+                Self::parse_cidchar(&mut cmap, &mut lines, count)?;
+            }
+            // Parse CID range mappings (Type0 /Encoding CMaps)
+            else if trimmed.ends_with("begincidrange") {
+                let count = Self::parse_count(trimmed)?;
+                Self::parse_cidrange(&mut cmap, &mut lines, count)?;
+            }
+        }
+
+        // /OneByteIdentityH declares an identity mapping over single bytes
+        // (pdf.js src/core/cmap.js).
+        let is_one_byte_identity_h = content.contains("/OneByteIdentityH");
+        if is_one_byte_identity_h && cmap.mappings.is_empty() && cmap.cid_mappings.is_empty() {
+            if cmap.codespace_ranges.is_empty() {
+                cmap.codespace_ranges.push((1, 0x00, 0xFF));
+            }
+            for c in 0..=255u16 {
+                cmap.cid_mappings.insert(c, c);
+            }
         }
 
         Ok(cmap)
+    }
+
+    /// Parses codespace-range entries: `<lo> <hi>` pairs declaring the source
+    /// code widths (1 or 2 bytes) of a Type0 /Encoding CMap.
+    fn parse_codespacerange<'a, I>(cmap: &mut CMap, lines: &mut I) -> PDFResult<()>
+    where
+        I: Iterator<Item = &'a str>,
+    {
+        let mut section = String::new();
+        while let Some(line) = lines.next() {
+            let trimmed = line.trim();
+            if trimmed == "endcodespacerange" {
+                break;
+            }
+            section.push_str(trimmed);
+            section.push(' ');
+        }
+
+        let tokens = Self::extract_hex_tokens(&section);
+        for pair in tokens.chunks_exact(2) {
+            let byte_len = ((pair[0].trim_matches(['<', '>']).len() + 1) / 2) as u8;
+            if !(1..=2).contains(&byte_len) {
+                continue;
+            }
+            let (Ok(lo), Ok(hi)) = (
+                Self::parse_hex_code(&pair[0]),
+                Self::parse_hex_code(&pair[1]),
+            ) else {
+                continue;
+            };
+            cmap.codespace_ranges.push((byte_len, lo, hi));
+        }
+
+        Ok(())
+    }
+
+    /// Parses cidchar entries: `<srcCode> dstCid` where dstCid is decimal or
+    /// `<hex>` (pdf.js src/core/cmap.js).
+    fn parse_cidchar<'a, I>(cmap: &mut CMap, lines: &mut I, count: usize) -> PDFResult<()>
+    where
+        I: Iterator<Item = &'a str>,
+    {
+        for _ in 0..count {
+            let line = lines.next().ok_or_else(|| {
+                PDFError::Generic("Unexpected end of cidchar section".to_string())
+            })?;
+            let trimmed = line.trim();
+            if trimmed == "endcidchar" {
+                break;
+            }
+
+            let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+            if tokens.len() < 2 {
+                continue;
+            }
+            let Ok(src_code) = Self::parse_hex_code(tokens[0]) else {
+                continue;
+            };
+            let dst_cid = tokens[1]
+                .parse::<u16>()
+                .or_else(|_| Self::parse_hex_code(tokens[1]));
+            let Ok(dst_cid) = dst_cid else {
+                continue;
+            };
+            cmap.cid_mappings.insert(src_code, dst_cid);
+        }
+
+        Ok(())
+    }
+
+    /// Parses cidrange entries: `<srcLo> <srcHi> dstCidStart` where dstCidStart
+    /// is decimal or `<hex>` (pdf.js src/core/cmap.js).
+    fn parse_cidrange<'a, I>(cmap: &mut CMap, lines: &mut I, count: usize) -> PDFResult<()>
+    where
+        I: Iterator<Item = &'a str>,
+    {
+        for _ in 0..count {
+            let line = lines.next().ok_or_else(|| {
+                PDFError::Generic("Unexpected end of cidrange section".to_string())
+            })?;
+            let trimmed = line.trim();
+            if trimmed == "endcidrange" {
+                break;
+            }
+
+            let hex_tokens = Self::extract_hex_tokens(trimmed);
+            if hex_tokens.len() < 2 {
+                continue;
+            }
+            let (Ok(src_lo), Ok(src_hi)) = (
+                Self::parse_hex_code(&hex_tokens[0]),
+                Self::parse_hex_code(&hex_tokens[1]),
+            ) else {
+                continue;
+            };
+            // The destination token is the text after the second '>'.
+            let Some(second_end) = trimmed.match_indices('>').nth(1).map(|(i, _)| i + 1) else {
+                continue;
+            };
+            let dst_token = trimmed[second_end..].trim();
+            let dst_start = dst_token
+                .parse::<u32>()
+                .or_else(|_| Self::parse_hex_code(dst_token).map(u32::from));
+            let Ok(dst_start) = dst_start else {
+                continue;
+            };
+
+            for (i, src_code) in (src_lo..=src_hi).enumerate() {
+                cmap.cid_mappings
+                    .insert(src_code, (dst_start + i as u32) as u16);
+            }
+        }
+
+        Ok(())
     }
 
     /// Parses the count from a "N beginbfchar" or "N beginbfrange" line.
@@ -329,14 +475,29 @@ impl CMap {
         self.mappings.get(&cid).copied()
     }
 
+    /// Looks up a character code's CID via the Type0 /Encoding mappings,
+    /// falling back to the ToUnicode mappings' numeric value.
+    #[inline]
+    pub fn lookup_cid(&self, code: u16) -> Option<u16> {
+        self.cid_mappings
+            .get(&code)
+            .copied()
+            .or_else(|| self.mappings.get(&code).map(|&ch| ch as u16))
+    }
+
+    /// Returns the parsed codespace ranges as `(byte_len, lo, hi)`.
+    pub fn codespace_ranges(&self) -> &[(u8, u16, u16)] {
+        &self.codespace_ranges
+    }
+
     /// Returns the number of mappings in this CMap.
     pub fn len(&self) -> usize {
-        self.mappings.len()
+        self.mappings.len().max(self.cid_mappings.len())
     }
 
     /// Returns true if this CMap has no mappings.
     pub fn is_empty(&self) -> bool {
-        self.mappings.is_empty()
+        self.mappings.is_empty() && self.cid_mappings.is_empty()
     }
 }
 
@@ -530,5 +691,47 @@ endbfchar
         let cmap = CMap::parse(cmap_data).unwrap();
         assert_eq!(cmap.to_unicode(0x00E0), Some('f'));
         assert_eq!(cmap.to_unicode(0x0005), Some('A'));
+    }
+
+    #[test]
+    fn test_one_byte_identity_h() {
+        let cmap_data = b"\
+/CMapName /OneByteIdentityH def
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+1 begincidrange
+<00> <FF> 0
+endcidrange
+";
+        let cmap = CMap::parse(cmap_data).unwrap();
+        assert_eq!(cmap.codespace_ranges(), &[(1, 0x00, 0xFF)]);
+        assert_eq!(cmap.lookup_cid(0x00), Some(0x00));
+        assert_eq!(cmap.lookup_cid(0x05), Some(0x05));
+        assert_eq!(cmap.lookup_cid(0xFF), Some(0xFF));
+        assert_eq!(cmap.to_unicode(0x05), None); // ToUnicode stays empty
+    }
+
+    #[test]
+    fn test_cidchar_and_codespace_ranges() {
+        let cmap_data = b"\
+2 begincodespacerange
+<00> <FF>
+<0000> <FFFF>
+endcodespacerange
+2 begincidchar
+<41> 97
+<42> <0063>
+endcidchar
+";
+        let cmap = CMap::parse(cmap_data).unwrap();
+        assert_eq!(
+            cmap.codespace_ranges(),
+            &[(1, 0x00, 0xFF), (2, 0x0000, 0xFFFF)]
+        );
+        assert_eq!(cmap.lookup_cid(0x41), Some(97));
+        assert_eq!(cmap.lookup_cid(0x42), Some(0x63));
+        assert_eq!(cmap.to_unicode(0x41), None); // ToUnicode stays empty
+        assert!(!cmap.is_empty());
     }
 }
