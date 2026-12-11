@@ -78,6 +78,14 @@ What this rule does **not** mean:
 - It does **not** forbid caching/mutation. The `DocStore` mutates and caches freely — it just
   does not spawn threads or drive a runtime to do so.
 
+> **Thread-model reality check (recorded, by design):** `PDFDocument` itself is `Send` but
+> `!Sync` today — its `XRef` object cache is a `RefCell<LruCache>` and the source is a
+> `Box<dyn DocumentSource>` without a `Sync` bound. One document is owned by one thread (or
+> moved, never shared); cross-thread rendering goes through `ResolvedPage`/`Page` snapshots,
+> which are `Send + Sync + 'static`. That split is deliberate — the single-threaded store
+> keeps WASM clean and the snapshot side keeps native shells parallel — not an accident to
+> be "fixed" by sprinkling `Mutex`es on the cache.
+
 ### B. A central DocStore is the single resolution point: `delta → base`, always
 
 One `DocStore` owns the progressively-loaded base (+ its caches) **and** the `DeltaLayer`.
