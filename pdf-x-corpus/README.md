@@ -415,6 +415,49 @@ corpus gate never covered any of this because the harness opens with
 the memory path; the dual-path diagnostic lives at
 `pdf-x-source-file/examples/open_paths.rs`.)
 
+(Fixed 2026-12-11 (final-final): **the last three dual-path open
+failures — 2347, issue10438, issue9105**. Two diseases. (1) The
+recovery scan advanced between objects by hunting `endobj`
+(`find_endobj`), so an object MISSING its `endobj` (10438/9105: object
+1's `<< /Title ... >>` runs straight into `2 0 obj`) swallowed the next
+header as body content — entry 2 (the catalog, per the trailer's
+/Root) was never recorded and fetch died with ObjectNotInXRef. pdf.js's
+`indexObjects` advances on `gEndobjRegExp =
+/\b(endobj|\d+\s+\d+\s+obj|xref|trailer\s*<<)\b/g` — matching a NEW
+header backs the scan up to its start so the next round records it
+("fixes issue9105_reduced.pdf", pdf.js's own comment). Ported as
+`find_object_boundary`/`object_region` (xref.rs): body ends at the
+first of endobj | `N G obj` | xref | `trailer <<` at a word boundary,
+resume exactly there; the implausible-header reject branch keeps
+scanning instead of truncating. Both files now extract text. (2)
+pdfbox/2347's trailer carries `/Encrypt null` — explicit null meaning
+"not encrypted" — and setup_encryption treated any present /Encrypt as
+a dict-to-be, failing the whole open with "Encrypt dict must be a
+dictionary". pdf.js gates on `encrypt instanceof Dict` and warns-then-
+ignores an unresolvable reference; both ported (setup_encryption,
+document.rs). Regression tests:
+`xref::tests::recover_scan_records_object_after_missing_endobj` and
+`document::tests::encrypt_null_opens_unencrypted`. Sweep after:
+992/999 — the seven remaining failures are all extraction-timeout
+(perf class: the six known 0344421/0411272/0938098/4559/4915/
+issue4648 plus issue15492 flirting with the 40s line); zero
+correctness failures left in the data layer on this corpus.
+
+**Collateral: pdfbox_4228 render changed (better) — golden
+re-adjudicated and regenerated.** 4228's xref is valid but references
+objects no subsection declares (object 1, 3–41, …), so a fetch-miss
+during open falls through to `recover_by_scan` and the whole table is
+rebuilt from the scan. The old scan could skip real objects when a
+garbage token inside stream data happened to start with `xref`
+(the `xref` branch jumps to the next `trailer` keyword) — it dropped
+nine real objects (114 a font encoding, 125 a `/Separation` space,
+375/731 `/BitsPerSample` spaces, …) and rendered them as fallbacks.
+The boundary port records them; 4-oracle arbitration
+(`tools/render-audit --only 4228`): critical→defect, text-pixel diff
+vs PDFium 23.21%→5.81%, worst tile 100%→75.4%. Golden regenerated in
+the same commit (`REPLACE=1`); full corpus gate on the new code:
+1229/1230 with only 4228 differing, green after regen.)
+
 (Fixed 2026-12-09: **V=2 unsigned /P bit pattern broke key derivation —
 corpus/0000325** — the /Encrypt /P field is a signed 32-bit int, but this
 producer writes the raw bit pattern as an unsigned decimal

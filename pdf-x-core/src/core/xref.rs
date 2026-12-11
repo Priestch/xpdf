@@ -342,9 +342,16 @@ impl XRef {
                 // same by attempting a read), and — crucially — keeps us from later parsing
                 // at bogus offsets where the lexer can loop on garbage.
                 if !plausible_object_start(buf, body_start) {
-                    position = find_endobj(buf, body_start)
-                        .map(|e| e.checked_add(b"endobj".len()).unwrap_or(length))
-                        .unwrap_or(body_start + token_len + 1);
+                    let resume = match find_object_boundary(buf, body_start) {
+                        Some(ObjectBoundary::Endobj(e)) => e + b"endobj".len(),
+                        Some(ObjectBoundary::Header(h))
+                        | Some(ObjectBoundary::Xref(h))
+                        | Some(ObjectBoundary::Trailer(h)) => h,
+                        // Nothing recordable follows: skip just past this
+                        // (implausible) header token and keep scanning.
+                        None => body_start + token_len + 1,
+                    };
+                    position = resume.max(body_start + 1);
                     continue;
                 }
 
@@ -358,7 +365,12 @@ impl XRef {
                     },
                 );
 
-                let body_end = find_endobj(buf, body_start).unwrap_or(length);
+                // (b) The body ends at the next `endobj` — or at a new object
+                // header when `endobj` is missing (pdf.js gEndobjRegExp,
+                // "fixes issue9105_reduced.pdf"): resuming the scan AT the
+                // header records it next round instead of swallowing it as
+                // body content.
+                let (body_end, resume) = object_region(buf, body_start);
                 let body = &buf[body_start..body_end];
 
                 // Detect an xref-stream object: its body contains `/XRef` followed by a
@@ -377,8 +389,8 @@ impl XRef {
                     obj_stms.push(num);
                 }
 
-                // Advance past this object to its `endobj` so the body isn't re-scanned.
-                position = body_end.checked_add(b"endobj".len()).unwrap_or(length);
+                // Continue at the boundary found in (b).
+                position = resume;
                 continue;
             }
 
@@ -1818,6 +1830,52 @@ mod tests {
     use super::*;
     use crate::core::Stream;
 
+    /// Recovery must not swallow an object whose predecessor is missing its
+    /// `endobj` (pdf.js gEndobjRegExp, "fixes issue9105_reduced.pdf"):
+    /// object 1's dict runs straight into `2 0 obj`, and the xref table's
+    /// offsets are bogus, so only the scan can find the catalog.
+    #[test]
+    fn recover_scan_records_object_after_missing_endobj() {
+        let mut v = b"%PDF-1.7\n1 0 obj\n<< /Producer (x) >>\n".to_vec();
+        let obj2 = v.len();
+        v.extend_from_slice(b"2 0 obj\n<< /Type /Catalog /Pages 3 0 R >>\nendobj\n");
+        let obj3 = v.len();
+        v.extend_from_slice(b"3 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+        let xref_pos = v.len();
+        v.extend_from_slice(b"xref\n0 4\n");
+        v.extend_from_slice(b"0000000000 65535 f \n");
+        // Bogus offsets (the fuzz shape of pdfjs/issue10438): object N
+        // recorded at byte N. The startxref still points here.
+        for n in 1..=3u32 {
+            v.extend_from_slice(format!("{:010} 00000 n \n", n).as_bytes());
+        }
+        v.extend_from_slice(
+            format!(
+                "trailer\n<< /Size 4 /Root 2 0 R >>\nstartxref\n{}\n%%EOF\n",
+                xref_pos
+            )
+            .as_bytes(),
+        );
+
+        let mut xref = XRef::new(Box::new(Stream::from_bytes(v)));
+        xref.recover_by_scan()
+            .expect("recovery scan rebuilds the xref");
+        match xref
+            .fetch(2, 0)
+            .expect("object 2 recorded despite missing endobj")
+            .as_ref()
+        {
+            PDFObject::Dictionary(dict) => {
+                assert!(dict.contains_key("Type"), "object 2 is the catalog");
+            }
+            other => panic!("expected catalog dict, got {other:?}"),
+        }
+        assert!(
+            xref.fetch(3, 0).is_ok(),
+            "objects after the catalog still recorded"
+        );
+    }
+
     #[test]
     fn test_xref_entry_is_free() {
         let free_entry = XRefEntry::Free {
@@ -2612,6 +2670,118 @@ fn parse_obj_header(token: &[u8]) -> Option<(u32, u32)> {
 /// `/XRef`-stream check and for advancing past the object).
 fn find_endobj(buf: &[u8], off: usize) -> Option<usize> {
     skip_until(buf, off, b"endobj")
+}
+
+/// What ended an object region during the recovery scan.
+#[derive(Debug, PartialEq)]
+enum ObjectBoundary {
+    /// `endobj` at this offset.
+    Endobj(usize),
+    /// A new `N G obj` header starts at this offset (the previous object is
+    /// missing its `endobj`).
+    Header(usize),
+    /// An `xref` table/stream keyword starts here.
+    Xref(usize),
+    /// A `trailer <<` keyword pair starts here.
+    Trailer(usize),
+}
+
+/// Find where the object starting at `from` ends: the first of `endobj`, a
+/// new `N G obj` header, an `xref` keyword, or `trailer <<` at a word
+/// boundary — in that scan order.
+///
+/// Port of pdf.js's `gEndobjRegExp = /\b(endobj|\d+\s+\d+\s+obj|xref|trailer\s*<<)\b/g`
+/// (xref.js `indexObjects`): searching for the next `obj` header rather
+/// than only `endobj` "ensure[s] that we won't skip over a new 'obj'
+/// operator in corrupt files where 'endobj' operators are missing (fixes
+/// issue9105_reduced.pdf)" — a missing `endobj` must not swallow the next
+/// object's header.
+fn find_object_boundary(buf: &[u8], from: usize) -> Option<ObjectBoundary> {
+    fn is_word(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+
+    let mut p = from;
+    while p < buf.len() {
+        let b = buf[p];
+        // `\b` before the match: the preceding byte must not be a word char
+        // (the scan position itself already skipped whitespace).
+        let bounded = p == 0 || !is_word(buf[p - 1]);
+
+        if bounded && b.is_ascii_digit() {
+            // `\d+\s+\d+\s+obj\b`
+            let mut q = p;
+            while q < buf.len() && buf[q].is_ascii_digit() {
+                q += 1;
+            }
+            let ws1 = q;
+            while q < buf.len() && buf[q].is_ascii_whitespace() {
+                q += 1;
+            }
+            if q > ws1 && q < buf.len() && buf[q].is_ascii_digit() {
+                while q < buf.len() && buf[q].is_ascii_digit() {
+                    q += 1;
+                }
+                let ws2 = q;
+                while q < buf.len() && buf[q].is_ascii_whitespace() {
+                    q += 1;
+                }
+                if q > ws2 && buf[q..].starts_with(b"obj") {
+                    let after = q + b"obj".len();
+                    if after >= buf.len() || !is_word(buf[after]) {
+                        return Some(ObjectBoundary::Header(p));
+                    }
+                }
+            }
+            // Not a header: resume at the first non-digit so a long digit
+            // run is not rescanned byte-by-byte. A boundary can only start
+            // where the preceding byte is not a word char, so nothing inside
+            // the skipped digits/whitespace is missed.
+            p = q.max(p + 1);
+            continue;
+        }
+
+        if bounded {
+            if b == b'e' && buf[p..].starts_with(b"endobj") {
+                let after = p + b"endobj".len();
+                if after >= buf.len() || !is_word(buf[after]) {
+                    return Some(ObjectBoundary::Endobj(p));
+                }
+            } else if b == b'x' && buf[p..].starts_with(b"xref") {
+                let after = p + b"xref".len();
+                if after >= buf.len() || !is_word(buf[after]) {
+                    return Some(ObjectBoundary::Xref(p));
+                }
+            } else if b == b't' && buf[p..].starts_with(b"trailer") {
+                // `trailer\s*<<\b`
+                let mut q = p + b"trailer".len();
+                while q < buf.len() && buf[q].is_ascii_whitespace() {
+                    q += 1;
+                }
+                if q + b"<<".len() <= buf.len() && &buf[q..q + b"<<".len()] == b"<<" {
+                    return Some(ObjectBoundary::Trailer(p));
+                }
+            }
+        }
+
+        p += 1;
+    }
+    None
+}
+
+/// Where to continue the recovery scan after the object whose body starts
+/// at `body_start`, and where that body ends (pdf.js computes both from
+/// the same `gEndobjRegExp` match). A missing `endobj` ends the body at
+/// the next boundary keyword and resumes the scan there, so a following
+/// header gets recorded instead of swallowed.
+fn object_region(buf: &[u8], body_start: usize) -> (usize, usize) {
+    match find_object_boundary(buf, body_start) {
+        Some(ObjectBoundary::Endobj(endobj)) => (endobj, endobj + b"endobj".len()),
+        Some(ObjectBoundary::Header(header))
+        | Some(ObjectBoundary::Xref(header))
+        | Some(ObjectBoundary::Trailer(header)) => (header, header),
+        None => (buf.len(), buf.len()),
+    }
 }
 
 /// Byte-scan a small window at `off` for `/Root <num> <generation> R` and return the ref.

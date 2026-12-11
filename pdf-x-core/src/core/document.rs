@@ -2214,8 +2214,21 @@ impl PDFDocument {
         let Some(encrypt_ref) = xref.get_encrypt_dict_ref() else {
             return Ok(None);
         };
-        // Fetch the /Encrypt dict BEFORE installing any decryptor (it is never encrypted).
-        let encrypt_obj = xref.fetch_if_ref(&encrypt_ref)?;
+        // Fetch the /Encrypt dict BEFORE installing any decryptor (it is never
+        // encrypted). pdf.js gates on `encrypt instanceof Dict` (xref.js
+        // XRef.parse): an explicit `/Encrypt null` (pdfbox/2347) or any other
+        // non-dictionary means "not encrypted", and an unresolvable reference
+        // is a warning — neither may abort the open.
+        let encrypt_obj = match xref.fetch_if_ref(&encrypt_ref) {
+            Ok(obj) => obj,
+            Err(e) => {
+                eprintln!("Warning: ignoring invalid /Encrypt reference: {e}");
+                return Ok(None);
+            }
+        };
+        if !matches!(encrypt_obj.as_ref(), PDFObject::Dictionary(_)) {
+            return Ok(None);
+        }
         let mut encrypt = EncryptDict::from_object(&encrypt_obj)?;
 
         // Record the /Encrypt object number so fetch can exempt it from decryption.
@@ -2952,6 +2965,33 @@ fn to_alpha_label(mut num: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `/Encrypt null` in the trailer means "not encrypted": pdf.js gates on
+    /// `encrypt instanceof Dict` (xref.js XRef.parse), so an explicit null
+    /// (pdfbox/2347) or any non-dictionary must not abort the open.
+    #[test]
+    fn encrypt_null_opens_unencrypted() {
+        let mut v = b"%PDF-1.4\n".to_vec();
+        let obj1 = v.len();
+        v.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let obj2 = v.len();
+        v.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+        let xref_pos = v.len();
+        v.extend_from_slice(b"xref\n0 3\n0000000000 65535 f \n");
+        v.extend_from_slice(format!("{:010} 00000 n \n", obj1).as_bytes());
+        v.extend_from_slice(format!("{:010} 00000 n \n", obj2).as_bytes());
+        v.extend_from_slice(
+            format!(
+                "trailer\n<< /Size 3 /Root 1 0 R /Encrypt null >>\nstartxref\n{}\n%%EOF\n",
+                xref_pos
+            )
+            .as_bytes(),
+        );
+
+        let mut doc = PDFDocument::open(v).expect("/Encrypt null must open as unencrypted");
+        assert!(!doc.is_encrypted(), "null /Encrypt is not encryption");
+        assert_eq!(doc.page_count().expect("pages resolve"), 0);
+    }
 
     /// Creates a minimal valid PDF document for testing.
     fn create_minimal_pdf() -> Vec<u8> {
