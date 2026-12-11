@@ -516,6 +516,12 @@ impl<'a, D: Device> RenderingContext<'a, D> {
         };
 
         self.save()?;
+        // Same containment as forms (pdf.js closePendingRestoreOPS +
+        // fresh per-stream StateManager): a charproc's unmatched `q`s are
+        // closed here, its stray `Q`s may not pop below entry depth.
+        let entry_depth = self.state_stack.len();
+        let previous_floor = self.state_floor;
+        self.state_floor = entry_depth;
         if let Some(resources) = glyph_resources {
             self.resources = Some(resources);
         }
@@ -528,6 +534,10 @@ impl<'a, D: Device> RenderingContext<'a, D> {
         }
         self.device.begin_type3_glyph();
         let result = self.process_content_stream_bytes(glyph.data.clone());
+        while self.state_stack.len() > entry_depth {
+            self.restore()?;
+        }
+        self.state_floor = previous_floor;
         self.device.end_type3_glyph();
         self.type3_shape_color = previous_type3_shape_color;
 

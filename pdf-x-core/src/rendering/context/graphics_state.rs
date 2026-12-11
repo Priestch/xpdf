@@ -415,6 +415,12 @@ impl<'a, D: Device> RenderingContext<'a, D> {
         // Process the mask content stream
         self.soft_mask_render_depth += 1;
         if self.save().is_ok() {
+            // Same containment as forms (pdf.js closePendingRestoreOPS +
+            // fresh per-stream StateManager): unmatched `q`s closed here,
+            // stray `Q`s floored at entry depth.
+            let entry_depth = self.state_stack.len();
+            let previous_floor = self.state_floor;
+            self.state_floor = entry_depth;
             self.current_state_mut().concat_matrix(&matrix);
             self.device.concat_matrix(&matrix);
             self.push_root_ctm();
@@ -430,6 +436,10 @@ impl<'a, D: Device> RenderingContext<'a, D> {
             }
 
             let _ = self.process_content_stream_bytes(decoded_data);
+            while self.state_stack.len() > entry_depth {
+                let _ = self.restore();
+            }
+            self.state_floor = previous_floor;
             self.pop_root_ctm();
             let _ = self.restore();
         }

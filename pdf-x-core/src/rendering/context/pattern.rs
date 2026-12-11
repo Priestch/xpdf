@@ -363,6 +363,14 @@ impl<'a, D: Device> RenderingContext<'a, D> {
                     tile_count += 1;
 
                     self.save()?;
+                    // Same containment as forms (pdf.js
+                    // closePendingRestoreOPS + fresh per-stream
+                    // StateManager): a tile stream's unmatched `q`s are
+                    // closed here, and its stray `Q`s may not pop below
+                    // the tile's entry depth.
+                    let entry_depth = self.state_stack.len();
+                    let previous_floor = self.state_floor;
+                    self.state_floor = entry_depth;
                     let mut tile_matrix = post_concat_translate(
                         base,
                         ix as f64 * pattern.x_step,
@@ -388,6 +396,10 @@ impl<'a, D: Device> RenderingContext<'a, D> {
                     self.device.clip_path(FillRule::NonZero)?;
 
                     render_result = self.process_content_stream_bytes(pattern.data.clone());
+                    while self.state_stack.len() > entry_depth {
+                        self.restore()?;
+                    }
+                    self.state_floor = previous_floor;
                     let restore_result = self.restore();
                     if render_result.is_err() {
                         break 'tiles;
@@ -482,6 +494,11 @@ impl<'a, D: Device> RenderingContext<'a, D> {
         self.pattern_depth += 1;
         let render_result = (|| -> PDFResult<()> {
             self.save()?;
+            // Same containment as forms (pdf.js closePendingRestoreOPS +
+            // fresh per-stream StateManager); see fill_with_tiling_pattern.
+            let entry_depth = self.state_stack.len();
+            let previous_floor = self.state_floor;
+            self.state_floor = entry_depth;
             self.current_state_mut().set_matrix(&cell_transform);
             self.device.set_matrix(&cell_transform);
             let _ = self.device.set_soft_mask(None);
@@ -504,6 +521,10 @@ impl<'a, D: Device> RenderingContext<'a, D> {
             self.device.clip_path(FillRule::NonZero)?;
 
             let result = self.process_content_stream_bytes(pattern.data.clone());
+            while self.state_stack.len() > entry_depth {
+                self.restore()?;
+            }
+            self.state_floor = previous_floor;
             let restore_result = self.restore();
             result?;
             restore_result

@@ -14,8 +14,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tiny_skia::{
     BlendMode as SkiaBlendMode, FillRule as SkiaFillRule, FilterQuality, LineCap as SkiaLineCap,
-    LineJoin as SkiaLineJoin, Mask, MaskType, Paint as SkiaPaint, Path, PathBuilder, Pixmap,
-    PixmapMut, PixmapRef, Rect, Stroke, Transform,
+    LineJoin as SkiaLineJoin, Mask, MaskType, Paint as SkiaPaint, Path, PathBuilder, PathSegment,
+    Pixmap, PixmapMut, PixmapRef, Point, Rect, Stroke, StrokeDash, Transform,
 };
 use ttf_parser::OutlineBuilder;
 
@@ -306,29 +306,38 @@ fn true_type_glyph_id_for_code(
     None
 }
 
+/// Build a dash pattern from PDF stroke props, scaling every interval and
+/// the offset by `scale` (1.0 for user space; the CTM's mean scale when
+/// the path was rebuilt in device space by the guard band).
+pub(super) fn build_skia_dash(stroke_props: &StrokeProps, scale: f32) -> Option<StrokeDash> {
+    if stroke_props.dash_array.is_empty() {
+        return None;
+    }
+    let mut intervals = Vec::with_capacity(stroke_props.dash_array.len() + 1);
+    for (i, &value) in stroke_props.dash_array.iter().enumerate() {
+        let mut value = value as f32;
+        if i % 2 == 0 && value <= 0.000001 {
+            value = 0.1;
+        } else if i % 2 == 1 {
+            value = value.max(0.0);
+        }
+        intervals.push(value * scale);
+    }
+    if intervals.len() % 2 == 1 {
+        intervals.push(*intervals.last().unwrap());
+    }
+    Some(StrokeDash::new(
+        intervals,
+        stroke_props.dash_offset as f32 * scale,
+    )?)
+}
+
 fn to_skia_stroke(
     stroke_props: &StrokeProps,
     transform: Transform,
     min_device_width: f32,
 ) -> Stroke {
-    let dash = if stroke_props.dash_array.is_empty() {
-        None
-    } else {
-        let mut intervals = Vec::with_capacity(stroke_props.dash_array.len() + 1);
-        for (i, &value) in stroke_props.dash_array.iter().enumerate() {
-            let mut value = value as f32;
-            if i % 2 == 0 && value <= 0.000001 {
-                value = 0.1;
-            } else if i % 2 == 1 {
-                value = value.max(0.0);
-            }
-            intervals.push(value);
-        }
-        if intervals.len() % 2 == 1 {
-            intervals.push(*intervals.last().unwrap());
-        }
-        tiny_skia::StrokeDash::new(intervals, stroke_props.dash_offset as f32)
-    };
+    let dash = build_skia_dash(stroke_props, 1.0);
     let mut width = stroke_props.line_width as f32;
     let scale_x = (transform.sx * transform.sx + transform.ky * transform.ky).sqrt();
     let scale_y = (transform.kx * transform.kx + transform.sy * transform.sy).sqrt();

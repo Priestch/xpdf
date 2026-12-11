@@ -25,6 +25,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod color;
 mod font;
 mod graphics_state;
+#[cfg(feature = "rendering")]
+mod icc_cache;
 mod imaging;
 mod interpreter;
 mod mesh;
@@ -178,6 +180,14 @@ pub struct RenderingContext<'a, D: Device> {
     /// recursive forms must not overflow the stack). Mirrors
     /// `Page::FORM_XOBJECT_MAX_DEPTH` on the legacy `Page::render` path.
     form_render_depth: usize,
+
+    /// Depth a content stream's `Q` may not pop below (the enclosing
+    /// form's entry depth). pdf.js runs every form on a fresh
+    /// StateManager and its canvas `restore()` no-ops on an empty
+    /// stack, so a stray `Q` inside a form can never eat the
+    /// enclosing page's states; the floor reproduces that clamp
+    /// (pdfbox/4516_2's forms carry Q-excesses of up to −10).
+    state_floor: usize,
 
     /// Replacement paint for uncolored tiling pattern streams.
     stencil_pattern_color: Option<Color>,
@@ -2111,8 +2121,6 @@ pub(super) fn color_from_icc_components_with_profile(
     profile_obj: &PDFObject,
     components: &[f64],
 ) -> Option<Color> {
-    use moxcms::{ColorProfile, Layout, TransformOptions};
-
     let PDFObject::Stream { dict, data } = profile_obj else {
         return None;
     };
@@ -2146,17 +2154,8 @@ pub(super) fn color_from_icc_components_with_profile(
         ));
     }
 
-    let src = ColorProfile::new_from_slice(&profile_data).ok()?;
-    let src_layout = match n {
-        1 => Layout::Gray,
-        3 => Layout::Rgb,
-        4 => Layout::Rgba,
-        _ => return None,
-    };
-    let dst = ColorProfile::new_srgb();
-    let transform = src
-        .create_transform_f32(src_layout, &dst, Layout::Rgb, TransformOptions::default())
-        .ok()?;
+    // One transform per profile, not per operator (see icc_cache.rs).
+    let transform = icc_cache::transform_for(&profile_data, n)?;
     let input: Vec<f32> = components.iter().take(n).map(|v| *v as f32).collect();
     let mut output = [0.0f32; 3];
     transform.transform(&input, &mut output).ok()?;
@@ -4449,6 +4448,7 @@ impl<'a, D: Device> RenderingContext<'a, D> {
             soft_mask_render_depth: 0,
             pattern_depth: 0,
             form_render_depth: 0,
+            state_floor: 1,
             stencil_pattern_color: None,
         }
     }
@@ -4579,7 +4579,15 @@ impl<'a, D: Device> RenderingContext<'a, D> {
         match op.op {
             // Graphics state operators
             OpCode::Save => self.save()?,
-            OpCode::Restore => self.restore()?,
+            // A stray `Q` (more Q than q in the stream) must not pop
+            // below the enclosing form's entry depth — pdf.js's fresh
+            // per-form StateManager plus the canvas empty-stack guard
+            // make the excess a no-op there.
+            OpCode::Restore => {
+                if self.state_stack.len() > self.state_floor {
+                    self.restore()?;
+                }
+            }
             OpCode::Transform => self.transform(&op.args)?,
 
             // Path construction operators
@@ -4726,6 +4734,26 @@ impl<'a, D: Device> RenderingContext<'a, D> {
                     "cm operator arguments must be numbers".to_string(),
                 ));
             }
+        }
+
+        // A non-finite CTM — a fuzzed operand, or a chained wild `cm` whose
+        // product overflows f64 (inf − inf = NaN) — is ignored, keeping the
+        // previous CTM. That is the HTML-canvas `transform()` contract
+        // pdf.js relies on ("If any of the arguments are infinite or NaN,
+        // then return"). Letting NaN through poisons every later draw:
+        // tiny-skia maps all points to NaN and fills whole pages with the
+        // current paint (pdfbox/4778's glued fuzz tokens).
+        let [a, b, c, d, e, f] = self.current_state().ctm;
+        let next = [
+            a * matrix[0] + c * matrix[1],
+            b * matrix[0] + d * matrix[1],
+            a * matrix[2] + c * matrix[3],
+            b * matrix[2] + d * matrix[3],
+            a * matrix[4] + c * matrix[5] + e,
+            b * matrix[4] + d * matrix[5] + f,
+        ];
+        if next.iter().any(|v| !v.is_finite()) {
+            return Ok(());
         }
 
         self.current_state_mut().concat_matrix(&matrix);

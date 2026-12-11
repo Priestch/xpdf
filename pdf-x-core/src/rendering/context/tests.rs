@@ -1216,7 +1216,10 @@ fn test_show_text_outside_text_object_is_not_fatal() {
     ctx.process_operation(&op)
         .expect("BT-less Tj without a font is skipped, not fatal");
 
-    let tf = Operation::new(OpCode::SetFont, vec![PDFObject::Name("F1".into()), PDFObject::Number(12.0)]);
+    let tf = Operation::new(
+        OpCode::SetFont,
+        vec![PDFObject::Name("F1".into()), PDFObject::Number(12.0)],
+    );
     ctx.process_operation(&tf).unwrap();
     ctx.process_operation(&op)
         .expect("BT-less Tj with a font renders leniently");

@@ -189,6 +189,12 @@ pub struct Lexer {
     /// where keywords like `stream`/`startxref` must stay whole — pdf.js
     /// passes the opMap only to the content-stream evaluator's Lexer.
     split_glued_commands: bool,
+    /// Content-stream lexers apply pdf.js's strict `getNumber` rule: a
+    /// digit-less number terminated by a non-delimiter is a FormatError
+    /// (which ends the operator list — the page keeps what's drawn so
+    /// far). Object lexers keep the historical 0.0 soften; their callers
+    /// do not have pdf.js's fetch-time recovery.
+    strict_content_numbers: bool,
 }
 
 impl Lexer {
@@ -203,6 +209,7 @@ impl Lexer {
             cmd_buf: String::new(),
             pending_inline_image_data: None,
             split_glued_commands: false,
+            strict_content_numbers: false,
         })
     }
 
@@ -214,6 +221,7 @@ impl Lexer {
     pub fn new_for_content_stream(stream: Box<dyn BaseStream>) -> PDFResult<Self> {
         let mut lexer = Self::new(stream)?;
         lexer.split_glued_commands = true;
+        lexer.strict_content_numbers = true;
         Ok(lexer)
     }
 
@@ -467,8 +475,33 @@ impl Lexer {
 
         // Must have at least one digit
         if ch < 0x30 || ch > 0x39 {
-            // Not a digit after optional sign/dot (e.g. "-î" in a corrupt/edited
-            // array). Adobe/pdf.js yield 0 and keep going; hard-erroring here
+            // pdf.js Lexer.getNumber (parser.js): a digit-less number
+            // terminated by whitespace, '(', '<', or EOF is 0 (Adobe-
+            // consistent, issue9252/issue15604); any OTHER terminator is a
+            // FormatError that ends the operator list — getOperatorList
+            // catches it, warns "ignoring errors", and finishes the page
+            // with everything drawn so far. That cutoff is load-bearing on
+            // fuzzed streams: pdfbox/4778's glued garbage (e.g. a bare
+            // `..`) would otherwise feed wild `cm` matrices and giant `w`
+            // widths into every later operator, page-filling the render.
+            // Content-stream lexers mirror the throw (mapped to
+            // end-of-stream by the evaluator); object lexers keep the
+            // historical 0.0 recovery for callers without pdf.js's
+            // fetch-time error handling.
+            if ch >= 0
+                && !Self::is_whitespace(ch)
+                && ch != 0x28
+                && ch != 0x3C
+                && self.strict_content_numbers
+            {
+                let name = char::from_u32(ch as u32)
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "?".to_string());
+                return Err(PDFError::content_stream_error(format!(
+                    "Invalid number: {name} (charCode {ch})"
+                )));
+            }
+            // Adobe/pdf.js yield 0 and keep going; hard-erroring here
             // aborts page render on otherwise recoverable books
             // (System Programming In Linux.pdf under ~/Books).
             if ch >= 0 && !Self::is_whitespace(ch) && !Self::is_special(ch) {

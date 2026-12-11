@@ -745,20 +745,26 @@ pub struct ContentStreamEvaluator {
     /// re-used by a later operator that is short on arguments.
     non_processed_args: Vec<PDFObject>,
 
-    /// Whether the last operator seen was a path-construction operator.
+    /// Whether the last operator seen was in the path OPS block
+    /// ([moveTo..endPath] — painting included).
     is_path_op: bool,
 
-    /// Consecutive invalid path-construction operators seen.
+    /// Consecutive invalid path operators seen.
     /// Source: pdf.js src/core/evaluator.js MAX_INVALID_PATH_OPS
     /// (issue14917.pdf / bug1443140.pdf).
     num_invalid_path_ops: usize,
 }
 
-/// Whether `op` is a path-construction operator (m/l/c/v/y/h/re/n).
+/// Whether `op` lies in the path OPS block — construction AND painting
+/// (m/l/c/v/y/h/re, S/s/f/F/f*/B/B*/b/b*, n).
 ///
-/// Source: pdf.js src/core/evaluator.js EvaluatorPreprocessor.read
-/// (issue14917.pdf / bug1443140.pdf).
-fn is_path_construction_op(op: OpCode) -> bool {
+/// Source: pdf.js src/core/evaluator.js EvaluatorPreprocessor.read —
+/// `_isPathOp = fn >= OPS.moveTo && fn <= OPS.endPath` (OPS numbering in
+/// src/shared/util.js; clip/eoClip sit OUTSIDE the block). The painting
+/// ops matter for the MAX_INVALID_PATH_OPS heuristic: an executed `f`
+/// between invalid `c`s keeps the run alive instead of resetting it
+/// (pdfjs/issue6342).
+fn is_path_op(op: OpCode) -> bool {
     matches!(
         op,
         OpCode::MoveTo
@@ -768,6 +774,14 @@ fn is_path_construction_op(op: OpCode) -> bool {
             | OpCode::CurveTo3
             | OpCode::ClosePath
             | OpCode::Rectangle
+            | OpCode::Stroke
+            | OpCode::CloseStroke
+            | OpCode::Fill
+            | OpCode::EOFill
+            | OpCode::FillStroke
+            | OpCode::EOFillStroke
+            | OpCode::CloseFillStroke
+            | OpCode::CloseEOFillStroke
             | OpCode::EndPath
     )
 }
@@ -1336,7 +1350,23 @@ impl ContentStreamEvaluator {
             }
 
             // Read next object - this can throw DataNotLoaded!
-            let obj = self.parser.get_object()?;
+            let obj = match self.parser.get_object() {
+                Ok(o) => o,
+                // The content lexer's strict getNumber port (pdf.js
+                // parser.js: whitespace/'('/'<'/EOF-terminated digit-less
+                // numbers are 0, anything else is a FormatError). pdf.js's
+                // throw unwinds to the operator-list builder, which warns
+                // "ignoring errors" and finishes the page with everything
+                // drawn so far — mirrored as end-of-stream, never a page
+                // failure (pdfbox/4778's glued `..` tokens end the garbage
+                // here instead of feeding wild matrices onward).
+                Err(PDFError::ContentStreamError { message })
+                    if message.starts_with("Invalid number:") =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            };
 
             match obj {
                 PDFObject::EOF => {
@@ -1352,6 +1382,21 @@ impl ContentStreamEvaluator {
                     let Ok(op) = OpCode::from_command(&cmd_str) else {
                         continue;
                     };
+
+                    // If the *previous* command wasn't a path operator, reset
+                    // the invalid-path-op heuristic below; then record whether
+                    // THIS one is. Port of pdf.js evaluator.js
+                    // EvaluatorPreprocessor.read (fixes issue14917.pdf) — and
+                    // `_isPathOp` there is the whole OPS block
+                    // [moveTo..endPath]: path PAINTING operators (S/s/f/F/f*/
+                    // B/B*/b/b*) count too, so an executed `f` between invalid
+                    // `c`s must NOT reset the run (pdfjs/issue6342's errored
+                    // form XObject relies on exactly that to stop mid-form).
+                    if !self.is_path_op {
+                        self.num_invalid_path_ops = 0;
+                    }
+                    self.is_path_op = is_path_op(op);
+
                     if op == OpCode::BeginInlineImage {
                         return self.read_inline_image_operation();
                     }
@@ -1362,11 +1407,6 @@ impl ContentStreamEvaluator {
                     // entries to `nonProcessedArgs`, a short one borrows them
                     // back; operators that still have too few operands are
                     // SKIPPED (pdf.js "Skipping command" warn).
-                    //
-                    // Invalid path-construction operators are also skipped, but
-                    // after MAX_INVALID_PATH_OPS (10) consecutive ones the stream
-                    // ends — pdf.js src/core/evaluator.js
-                    // (issue14917.pdf / bug1443140.pdf).
                     let (num_args, variable_args) = op.arg_spec();
                     if !variable_args {
                         let mut args_len = args.len();
@@ -1386,19 +1426,18 @@ impl ContentStreamEvaluator {
                             }
                         }
                         if args_len < num_args {
-                            if is_path_construction_op(op) {
-                                // pdf.js MAX_INVALID_PATH_OPS: skip invalid path
-                                // ops, but abort after 10 consecutive ones
-                                // (src/core/evaluator.js, issue14917.pdf /
-                                // bug1443140.pdf).
-                                if self.is_path_op {
-                                    self.num_invalid_path_ops += 1;
-                                    if self.num_invalid_path_ops > 10 {
-                                        return Ok(None);
-                                    }
-                                } else {
-                                    self.is_path_op = true;
-                                    self.num_invalid_path_ops = 1;
+                            // Incomplete path operators can produce chaotic
+                            // artifacts, so after MAX_INVALID_PATH_OPS (10)
+                            // of them the stream ENDS — pdf.js throws a
+                            // FormatError that unwinds to the operator-list
+                            // builder, which warns "ignoring errors" and
+                            // finishes the page with everything drawn so far
+                            // (src/core/evaluator.js, issue14917.pdf /
+                            // bug1443140.pdf).
+                            if self.is_path_op {
+                                self.num_invalid_path_ops += 1;
+                                if self.num_invalid_path_ops > 10 {
+                                    return Ok(None);
                                 }
                             }
                             // Too few operands — the command cannot run, skip it.
@@ -1407,10 +1446,6 @@ impl ContentStreamEvaluator {
                         }
                     }
 
-                    self.is_path_op = is_path_construction_op(op);
-                    if !self.is_path_op {
-                        self.num_invalid_path_ops = 0;
-                    }
                     return Ok(Some(Operation::new(op, normalize_args(op, args))));
                 }
                 // Null operands are dropped, never accumulated: pdf.js's
@@ -1423,6 +1458,19 @@ impl ContentStreamEvaluator {
                 // Everything else is an operand
                 _ => {
                     args.push(obj);
+                    // pdf.js caps the operand stack at 33: a longer run with
+                    // no operator between is a stream gone off the rails
+                    // (glued fuzz tokens would otherwise accumulate forever),
+                    // and it throws a FormatError that unwinds to the
+                    // operator-list builder — which warns and ends the
+                    // stream, keeping everything drawn so far (evaluator.js
+                    // `if (args.length > 33) throw new FormatError`; the
+                    // page-wide wild-`cm` strokes of pdfbox/4778 never
+                    // happen there for exactly this reason). Mirrored here
+                    // as end-of-stream.
+                    if args.len() > 33 {
+                        return Ok(None);
+                    }
                 }
             }
         }
@@ -1661,6 +1709,69 @@ mod tests {
         let lexer = Lexer::new(stream).unwrap();
         let parser = Parser::new(lexer).unwrap();
         ContentStreamEvaluator::new(parser)
+    }
+
+    /// Content-stream lexers carry pdf.js's strict `getNumber` rule; see
+    /// `Lexer::new_for_content_stream` and the `Invalid number` mapping in
+    /// `read_operation`.
+    fn create_content_evaluator(content: &str) -> ContentStreamEvaluator {
+        let data = content.as_bytes().to_vec();
+        let stream = Box::new(Stream::from_bytes(data)) as Box<dyn crate::core::BaseStream>;
+        let lexer = Lexer::new_for_content_stream(stream).unwrap();
+        let parser = Parser::new(lexer).unwrap();
+        ContentStreamEvaluator::new(parser)
+    }
+
+    /// A digit-less number terminated by a non-delimiter is a FormatError in
+    /// pdf.js (parser.js getNumber) that ends the operator list — the page
+    /// keeps everything drawn so far. Mirrored as end-of-stream: `..` (a
+    /// glued-fuzz token, pdfbox/4778) stops the stream instead of feeding
+    /// garbage operands into later `cm`/`w` operators. NB: our Parser keeps
+    /// a TWO-token lookahead (buf1/buf2), so the command whose `shift` lexes
+    /// the bad token is swallowed too — the cutoff fires up to one command
+    /// earlier than pdf.js (which lexes single-token); acceptable for this
+    /// fuzz class and covered by the pdfbox/4778 golden.
+    #[test]
+    fn test_strict_content_number_ends_stream() {
+        let mut evaluator =
+            create_content_evaluator("1 0 0 1 10 20 cm\nq\nq\nq\nq\n..\n0 99.996 0 RG 5 6 m S\n");
+        let op1 = evaluator.read_operation().unwrap().unwrap();
+        assert_eq!(op1.op, OpCode::Transform);
+        assert_eq!(op1.args.len(), 6);
+        assert_eq!(
+            evaluator.read_operation().unwrap().unwrap().op,
+            OpCode::Save
+        );
+        assert_eq!(
+            evaluator.read_operation().unwrap().unwrap().op,
+            OpCode::Save
+        );
+        // The `..` token ends the stream — no error, no further ops (the
+        // third q fell to the two-token-lookahead swallow above).
+        assert!(evaluator.read_operation().unwrap().is_none());
+    }
+
+    /// pdf.js softens a digit-less number to 0 only when terminated by
+    /// whitespace, '(', '<', or EOF (Adobe-consistent, issue9252/15604):
+    /// `. q` lexes as 0 then `q`.
+    #[test]
+    fn test_whitespace_terminated_digitless_number_is_zero() {
+        let mut evaluator = create_content_evaluator(". q 1 2 m\n");
+        let op1 = evaluator.read_operation().unwrap().unwrap();
+        assert_eq!(op1.op, OpCode::Save);
+    }
+
+    /// Object lexers keep the historical recovery: a digit-less number is
+    /// consumed as 0 and parsing continues (pdf.js relies on fetch-time
+    /// recovery there, which pdf-x object callers lack).
+    #[test]
+    fn test_object_lexer_softens_digitless_number() {
+        let mut evaluator = create_evaluator(".. 3 4 l S");
+        let mut ops = Vec::new();
+        while let Ok(Some(op)) = evaluator.read_operation() {
+            ops.push(op.op.to_command().to_string());
+        }
+        assert_eq!(ops, ["l", "S"]);
     }
 
     /// Garbage bytes (e.g. an undecrypted RC4 content stream) must not spin

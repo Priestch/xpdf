@@ -303,6 +303,92 @@ three now render to completion — the old goldens had captured the
 early-abort renders, so they are re-arbitrated and regenerated vs
 mutool.)
 
+(Fixed 2026-12-11 (later same day): **pdfbox/4778 p1 rendered as one
+solid green page — the fuzz stream needs pdf.js's lexer cutoff** —
+arbitration vs pdf.js's own render showed the ①a tree filling the whole
+page green where pdf.js draws the CAD plan plus a bounded green stroke
+blob. Root cause: pdf.js's `Lexer.getNumber` THROWS on a digit-less
+number terminated by anything other than whitespace/'('/'<'/EOF
+(parser.js; the throw unwinds to getOperatorList, which warns
+"ignoring errors" and finishes the page with what's drawn) — 4778's
+glued `..` tokens stop the stream there. pdf-x's port had softened
+EVERY digit-less number to 0, so the garbage kept flowing: 2073 wild
+`cm` matrices (sx up to 2.3e7, NaN by chained overflow) and 771 giant
+`w` widths executed per page, and tiny-skia's i32 scan converter
+saturated the geometry into page-wide fills. Fixes, in order of
+decisiveness: (1) strict getNumber for CONTENT lexers only (object
+lexers keep the 0.0 recovery for callers without fetch-time recovery),
+mapped to end-of-stream; (2) >33-pending-operands cap (evaluator.js
+"Too many arguments"); (3) non-finite CTM guards at cm and at the
+device's concat_matrix/set_matrix (canvas transform() contract); (4)
+±2^24 path guard bands in user AND device space (device-space rebuild
+rescales the stroke). Result: 99.78/98.03/97.73% match vs the pdf.js
+render (p0/p1/p2). NB: release profiles build with panic=abort, so
+the scan-converter catch_unwind guards are debug-profile-only —
+release exposure tracked in the backlog.)
+
+(Also 2026-12-11, two containment bugs the same gate surfaced:
+**(a) pdfjs/issue6342 lost its page text** — the errored form
+XObject's stream ends mid-garbage, its leading `q` unmatched; the form
+wrapper's restore() then popped the content's `q` instead of its own
+save, leaking the form's BBox clip (x[25..70] y[30..55]) past the form
+boundary and clipping away everything drawn after it. pdf.js closes
+unmatched `q`s with synthetic restores at every content-stream end,
+success AND error path (`closePendingRestoreOPS`, evaluator.js —
+"Some PDFs don't close all restores inside object/form. Closing those
+for them."); ported into paint_form_xobject. The same file also
+exposed that MAX_INVALID_PATH_OPS's `_isPathOp` is the WHOLE OPS
+block [moveTo..endPath] — painting ops included — so an executed `f`
+between invalid `c`s must keep the counter alive (a
+construction-only check reset it and cut the stream one command too
+late). Together: 96.40% vs pdf.js (①a was 94.73% — and ①a only
+looked competitive because it didn't cut at all, drawing the garbage
+instead). **(b) pdfjs/bug1072164 + separation_none** — late-surfaced
+①a golden shifts the partial ①a gate never exercised: bug1072164
+(huge coordinates) now 99.11% vs pdf.js (golden was 97.42%);
+separation_none is a no-consensus file (pdf.js errors on /Separation
+/None, mutool fills the page black; pdf-x's invisible fill +
+default-width edge stroke is the spec reading — interior white,
+~127-gray half-stroke border). Eight goldens re-arbitrated and
+regenerated with the fix tree: pdfbox 1940/3686/3693/3703/4778,
+bug1072164, issue6342, separation_none.)
+
+(Fixed 2026-12-11 (even later): **pdfbox/4516_2 broke — the q/Q
+containment needed the stray-`Q` half too** — 4516_2 is a q/Q-imbalance
+stress file (its form streams run imbalances of −10..+9 in BOTH
+directions). The closePendingRestoreOPS port closed dangling `q`s but
+let a stray `Q` pop below the form's entry depth; the wrapper's own
+restore then ate one MORE page state per negative-imbalance form, and
+hundreds of forms later the whole payslip degraded to gray slabs.
+pdf.js cannot have this failure: every form runs on a FRESH
+StateManager and its canvas restore() no-ops on an empty stack, so a
+stray `Q` inside a form can never eat the enclosing page's states.
+Ported as `state_floor` (the `Q` handler may not pop below the
+sub-stream's entry depth), applied at every sub-stream boundary:
+form XObjects, tiling-pattern tiles, Type3 charprocs, soft-mask
+groups. 4516_2: 82.74→88.74% vs pdf.js (structurally identical to the
+golden; residual is ≤8-level AA noise). Same gate: pdfjs/issue1905
+20.22→92.93% vs pdf.js (the containment also fixed it); issue17169
+98.38→97.81% — one table cell now draws ghost text pdf.js suppresses
+(font/state residual, not yet root-caused, tracked in the backlog).
+Their three goldens regenerated with the same tree; serial rerun 3/3.)
+
+(Fixed 2026-12-11 (last): **pdfbox/6008 was ungateable — every color
+operator rebuilt the ICC transform**. gdb sampling of the stuck gate
+showed `set_stroke_color → color_from_icc_components_with_profile →
+moxcms create_transform_f32 → build_gamma_table<65536> → DoubleDouble
+pow` on every `sc`/`SC` over the file's gray ICCBased space: profile
+decompression + parse + a 65536-entry gamma table (extended-precision
+pow per entry) per operand, on a 10MB stream full of them. The gate
+never reached a `test result:` line (earlier "85min" full-gate figures
+quietly died at this test too). Document profiles now go through
+`icc_cache.rs` — one transform per profile (FNV-1a keyed, stored bytes
+re-compared on hit, 32-entry cap), same LazyLock-once idiom the static
+CMYK profile already used. 6008: unbounded(>75min, unfinished) → 112s,
+byte-identical to its pre-existing golden — the cache is provably
+transparent. `lab_icc.rs` still rebuilds per white point at
+image-batch grain; only worth caching if a hot file shows up.)
+
 (Fixed 2026-12-09: **V=2 unsigned /P bit pattern broke key derivation —
 corpus/0000325** — the /Encrypt /P field is a signed 32-bit int, but this
 producer writes the raw bit pattern as an unsigned decimal

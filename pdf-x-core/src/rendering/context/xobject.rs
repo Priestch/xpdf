@@ -1115,6 +1115,18 @@ impl<'a, D: Device> RenderingContext<'a, D> {
         }
 
         self.save()?;
+        // Depth the content may push `q`s to; everything above it at stream
+        // end is an unmatched save (pdf.js `closePendingRestoreOPS`,
+        // evaluator.js: synthetic `restore`s at every content-stream end,
+        // success AND error path — "Some PDFs don't close all restores
+        // inside object/form. Closing those for them."). A stray `Q` in
+        // the content is the mirror case: it must not pop BELOW this
+        // depth either (pdf.js's fresh per-form StateManager + canvas
+        // empty-stack guard), so the `Q` handler is floored here —
+        // pdfbox/4516_2's forms carry q/Q imbalances in BOTH directions.
+        let entry_depth = self.state_stack.len();
+        let previous_floor = self.state_floor;
+        self.state_floor = entry_depth;
         let previous_resources = self.resources.clone();
 
         // Keep restore/resource rollback deterministic even on early errors.
@@ -1152,6 +1164,17 @@ impl<'a, D: Device> RenderingContext<'a, D> {
             self.pop_root_ctm();
             form_result
         })();
+
+        // Close the form's unmatched `q`s. Without this, a stream cut
+        // mid-content (MAX_INVALID_PATH_OPS, strict getNumber) leaves the
+        // wrapper's restore() popping the content's `q` instead of its own
+        // save — the form's BBox clip then leaks past the form boundary,
+        // and pdfjs/issue6342's errored form hides everything drawn after
+        // it (the page's text vanished exactly this way).
+        while self.state_stack.len() > entry_depth {
+            self.restore()?;
+        }
+        self.state_floor = previous_floor;
 
         self.resources = previous_resources;
         let restore_result = self.restore();

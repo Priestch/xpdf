@@ -2,6 +2,115 @@
 
 use super::*;
 
+/// Path-coordinate guard band (user space, 2^24). tiny-skia's scan
+/// converter works on i32 points: a vertex beyond this band saturates
+/// there, turning a fuzzed far-away coordinate (pdfbox/4778 carries `m`
+/// operands around 5e12) into page-spanning edges — the whole page fills
+/// with the current paint. A browser canvas guard-band-clips the same
+/// geometry (pdf.js relies on that; Skia intersects with the device clip
+/// before scanning). Pinning out-of-band vertices to the band edge
+/// reproduces it: a canvas is at most ~32767 px, so a vertex 512× beyond
+/// it is visually indistinguishable from infinitely far away.
+const PATH_GUARD_BAND: f64 = 16_777_216.0;
+
+fn guard_band(v: f64) -> f64 {
+    v.clamp(-PATH_GUARD_BAND, PATH_GUARD_BAND)
+}
+
+/// Device-space guard band (f32 twin of [`PATH_GUARD_BAND`]).
+const DEVICE_GUARD_BAND: f32 = 16_777_216.0;
+
+fn guard_band_point(p: Point) -> Point {
+    Point::from_xy(
+        p.x.clamp(-DEVICE_GUARD_BAND, DEVICE_GUARD_BAND),
+        p.y.clamp(-DEVICE_GUARD_BAND, DEVICE_GUARD_BAND),
+    )
+}
+
+/// Rebuild `path` in device space when the CTM pushes its geometry beyond
+/// tiny-skia's i32 comfort zone: the user-space guard band above cannot
+/// help when a (still finite) fuzzed `cm` chain scales in-band points to
+/// ~1e14 device px (pdfbox/4778). Sane geometry takes the fast path and
+/// rasterizes exactly as before; only out-of-band paths come back
+/// pre-transformed with an identity transform (the caller's stroke params
+/// must then be converted to device space — see [`device_space_stroke`]).
+fn guard_band_device_path(path: &Path, transform: Transform) -> (Path, Transform) {
+    let bounds = path.bounds();
+    // The transformed path lies inside the transformed bounds rect, so its
+    // device bbox is covered by the four mapped corners.
+    let mut corners = [
+        Point::from_xy(bounds.left(), bounds.top()),
+        Point::from_xy(bounds.right(), bounds.top()),
+        Point::from_xy(bounds.left(), bounds.bottom()),
+        Point::from_xy(bounds.right(), bounds.bottom()),
+    ];
+    for c in &mut corners {
+        transform.map_point(c);
+    }
+    let in_band = corners.iter().all(|p| {
+        p.x.is_finite()
+            && p.y.is_finite()
+            && p.x.abs() <= DEVICE_GUARD_BAND
+            && p.y.abs() <= DEVICE_GUARD_BAND
+    });
+    if in_band {
+        return (path.clone(), transform);
+    }
+
+    let mut pb = PathBuilder::new();
+    let map = |p: &Point| {
+        let mut q = *p;
+        transform.map_point(&mut q);
+        guard_band_point(q)
+    };
+    for seg in path.segments() {
+        match seg {
+            PathSegment::MoveTo(p) => pb.move_to(map(&p).x, map(&p).y),
+            PathSegment::LineTo(p) => pb.line_to(map(&p).x, map(&p).y),
+            PathSegment::QuadTo(p1, p) => {
+                pb.quad_to(map(&p1).x, map(&p1).y, map(&p).x, map(&p).y);
+            }
+            PathSegment::CubicTo(p1, p2, p) => {
+                pb.cubic_to(
+                    map(&p1).x,
+                    map(&p1).y,
+                    map(&p2).x,
+                    map(&p2).y,
+                    map(&p).x,
+                    map(&p).y,
+                );
+            }
+            PathSegment::Close => pb.close(),
+        }
+    }
+    match pb.finish() {
+        Some(p) => (p, Transform::identity()),
+        // Degenerate rebuild: keep the original call shape.
+        None => (path.clone(), transform),
+    }
+}
+
+/// Convert a user-space stroke (for the original path/CTM pair) to device
+/// space, for use with a pre-transformed path + identity transform. The
+/// dash pattern is rebuilt from the PDF stroke props — tiny-skia's
+/// `StrokeDash` internals are private.
+fn device_space_stroke(
+    stroke: &Stroke,
+    stroke_props: &StrokeProps,
+    transform: Transform,
+) -> Stroke {
+    let scale_x = (transform.sx * transform.sx + transform.ky * transform.ky).sqrt();
+    let scale_y = (transform.kx * transform.kx + transform.sy * transform.sy).sqrt();
+    let scale = ((scale_x + scale_y) * 0.5).max(1e-6);
+    Stroke {
+        width: stroke.width * scale,
+        miter_limit: stroke.miter_limit,
+        line_cap: stroke.line_cap,
+        line_join: stroke.line_join,
+        dash: build_skia_dash(stroke_props, scale),
+    }
+}
+
 impl<'a> SkiaDevice<'a> {
     pub(super) fn begin_path(&mut self) {
         self.path_builder = PathBuilder::new();
@@ -17,7 +126,8 @@ impl<'a> SkiaDevice<'a> {
             self.path_subpath_open = false;
             return;
         }
-        self.path_builder.move_to(x as f32, y as f32);
+        self.path_builder
+            .move_to(guard_band(x) as f32, guard_band(y) as f32);
         self.path_has_ops = true;
         self.path_subpath_open = true;
     }
@@ -27,7 +137,8 @@ impl<'a> SkiaDevice<'a> {
             return;
         }
         self.ensure_subpath(x, y);
-        self.path_builder.line_to(x as f32, y as f32);
+        self.path_builder
+            .line_to(guard_band(x) as f32, guard_band(y) as f32);
         self.path_has_ops = true;
     }
 
@@ -37,12 +148,12 @@ impl<'a> SkiaDevice<'a> {
         }
         self.ensure_subpath(x, y);
         self.path_builder.cubic_to(
-            cp1x as f32,
-            cp1y as f32,
-            cp2x as f32,
-            cp2y as f32,
-            x as f32,
-            y as f32,
+            guard_band(cp1x) as f32,
+            guard_band(cp1y) as f32,
+            guard_band(cp2x) as f32,
+            guard_band(cp2y) as f32,
+            guard_band(x) as f32,
+            guard_band(y) as f32,
         );
         self.path_has_ops = true;
     }
@@ -54,7 +165,8 @@ impl<'a> SkiaDevice<'a> {
     /// tolerance.
     fn ensure_subpath(&mut self, x: f64, y: f64) {
         if !self.path_subpath_open {
-            self.path_builder.move_to(x as f32, y as f32);
+            self.path_builder
+                .move_to(guard_band(x) as f32, guard_band(y) as f32);
             self.path_subpath_open = true;
         }
     }
@@ -62,20 +174,23 @@ impl<'a> SkiaDevice<'a> {
     pub(super) fn rect(&mut self, x: f64, y: f64, width: f64, height: f64) {
         // Handle invalid rectangles gracefully
         // PDFs may have negative or zero dimensions, or NaN values
-        let xf = x as f32;
-        let yf = y as f32;
-        let wf = width as f32;
-        let hf = height as f32;
-
-        // Create a valid rectangle, clamping to reasonable bounds
-        if wf > 0.0
-            && hf > 0.0
-            && xf.is_finite()
-            && yf.is_finite()
-            && wf.is_finite()
-            && hf.is_finite()
+        if x.is_finite()
+            && y.is_finite()
+            && width.is_finite()
+            && height.is_finite()
+            && width > 0.0
+            && height > 0.0
         {
-            if let Some(rect) = Rect::from_xywh(xf, yf, wf, hf) {
+            // Clamp the corners (not x/y/w/h independently) so a rect that
+            // covers the universe still covers the whole guard band.
+            let x1 = guard_band(x + width);
+            let y1 = guard_band(y + height);
+            if let Some(rect) = Rect::from_ltrb(
+                guard_band(x) as f32,
+                guard_band(y) as f32,
+                x1 as f32,
+                y1 as f32,
+            ) {
                 self.path_builder.push_rect(rect);
                 self.path_has_ops = true;
                 return;
@@ -178,27 +293,42 @@ impl<'a> SkiaDevice<'a> {
         let sk_paint = to_skia_paint(paint, blend_mode, self.current_state().opacity);
         let clip_mask = self.get_clip_mask();
 
+        // Guard-band the geometry: unchanged fast path for sane bounds,
+        // pre-transformed device-space path + identity for wild CTMs.
+        let (path, raster_transform) = guard_band_device_path(&path, transform);
+        // Strokes are always built against the ORIGINAL CTM (user-space
+        // width + min-width bump relative to its scale); a guard-band
+        // rebuild then rescales to device space.
+        let build_stroke = || {
+            let s = to_skia_stroke(
+                stroke_props,
+                transform,
+                stroke_props.min_device_width as f32,
+            );
+            if raster_transform.is_identity() && !transform.is_identity() {
+                device_space_stroke(&s, stroke_props, transform)
+            } else {
+                s
+            }
+        };
+
         match mode {
             PathDrawMode::Fill(fill_rule) => {
                 self.pixmap.fill_path(
                     &path,
                     &sk_paint,
                     to_skia_fill_rule(fill_rule),
-                    transform,
+                    raster_transform,
                     clip_mask.as_ref(),
                 );
             }
             PathDrawMode::Stroke => {
-                let sk_stroke = to_skia_stroke(
-                    stroke_props,
-                    transform,
-                    stroke_props.min_device_width as f32,
-                );
+                let sk_stroke = build_stroke();
                 self.pixmap.stroke_path(
                     &path,
                     &sk_paint,
                     &sk_stroke,
-                    transform,
+                    raster_transform,
                     clip_mask.as_ref(),
                 );
             }
@@ -207,19 +337,15 @@ impl<'a> SkiaDevice<'a> {
                     &path,
                     &sk_paint,
                     to_skia_fill_rule(fill_rule),
-                    transform,
+                    raster_transform,
                     clip_mask.as_ref(),
                 );
-                let sk_stroke = to_skia_stroke(
-                    stroke_props,
-                    transform,
-                    stroke_props.min_device_width as f32,
-                );
+                let sk_stroke = build_stroke();
                 self.pixmap.stroke_path(
                     &path,
                     &sk_paint,
                     &sk_stroke,
-                    transform,
+                    raster_transform,
                     clip_mask.as_ref(),
                 );
             }
@@ -257,13 +383,14 @@ impl<'a> SkiaDevice<'a> {
         // Create the clip mask immediately using the current CTM
         // This ensures the mask is in the correct coordinate space
         let transform = self.current_state().transform;
+        let (path, raster_transform) = guard_band_device_path(&path, transform);
         let fill_rule = match rule {
             FillRule::NonZero => SkiaFillRule::Winding,
             FillRule::EvenOdd => SkiaFillRule::EvenOdd,
         };
 
         if let Some(mut mask) = Mask::new(self.pixmap.width(), self.pixmap.height()) {
-            mask.fill_path(&path, fill_rule, true, transform);
+            mask.fill_path(&path, fill_rule, true, raster_transform);
             // A real clip intersected with the empty region stays empty.
             if self.current_state().clip_empty {
                 return Ok(());
@@ -300,6 +427,7 @@ impl<'a> SkiaDevice<'a> {
         };
 
         let transform = self.current_state().transform;
+        let (path, raster_transform) = guard_band_device_path(&path, transform);
         let Some(mut stroke_pixmap) = Pixmap::new(self.pixmap.width(), self.pixmap.height()) else {
             self.current_state_mut().clip_mask = None;
             return Ok(());
@@ -313,7 +441,12 @@ impl<'a> SkiaDevice<'a> {
             transform,
             stroke_props.min_device_width as f32,
         );
-        stroke_pixmap.stroke_path(&path, &paint, &stroke, transform, None);
+        let stroke = if raster_transform.is_identity() && !transform.is_identity() {
+            device_space_stroke(&stroke, stroke_props, transform)
+        } else {
+            stroke
+        };
+        stroke_pixmap.stroke_path(&path, &paint, &stroke, raster_transform, None);
 
         let stroke_mask = Mask::from_pixmap(stroke_pixmap.as_ref(), MaskType::Alpha);
         // A real stroke clip intersected with the empty region stays empty.
