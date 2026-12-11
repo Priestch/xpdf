@@ -481,6 +481,25 @@ test `get_byte_sequential_matches_range_across_chunk_boundaries`
 (sequential reads across three boundaries, EOF error, stale-pin jump
 re-resolution) in `pdf-x-source-file`.)
 
+(2026-12-11 (fresh): **data-oracle audit rerun on the post-①/② tree,
+full 999-file scope** — `data_oracle_ledger_fresh.json`. Previous
+baselines covered only 279 files (ledger + `_rest` + `_serr`, from
+before the ①a/①b/①d fix batches). Fresh tally: **PASS 879 / MIXED 93
+/ PDFX_FAIL 3 / PIKEPDF_FAIL 12 / PLAYA_FAIL 10 / INSUFFICIENT 2**.
+Page verdicts inside the 93 MIXED: 295 ORACLE_SPLIT (the oracles
+disagree with each other; arbitration material, not pdf-x bugs), 222
+PASS, 110 PDFX_BUG (both oracles agree, pdf-x differs) across 18
+files. Of those 18: on the OLD 279-file scope only issue9129 remains
+(5 pages, pre-existing); the other 17 files (issue1721 x35, 3446 x30,
+0010055 x10, issue1466 x9, issue14917 x5, …) are new discoveries from
+the 720 files the old audits never covered — no regressions from
+①/②: the recently-fixed files are clean (4228 PASS, issue10438
+PASS, issue9105 PASS, 2347 MIXED only on a p1 ORACLE_SPLIT where
+pikepdf and playa themselves disagree about an inline image).
+The 3 PDFX_FAIL are 3693/issue2098/issue7303 (crash/parse-fail class,
+known backlog). Next: triage the 110 PDFX_BUG pages — start with
+issue1721 and 3446, the two big contributors.)
+
 (Fixed 2026-12-09: **V=2 unsigned /P bit pattern broke key derivation —
 corpus/0000325** — the /Encrypt /P field is a signed 32-bit int, but this
 producer writes the raw bit pattern as an unsigned decimal
