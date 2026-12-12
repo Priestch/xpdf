@@ -87,6 +87,9 @@ fn main() {
 
 /// Corpus-test range syntax: `..=N`, `A..=B`, `A..` (defaults to all pages).
 fn parse_range(s: &str) -> std::ops::RangeInclusive<usize> {
+    if s == ".." {
+        return 0..=usize::MAX;
+    }
     if let Some((start, end)) = s.split_once("..=") {
         let start = if start.is_empty() {
             0
@@ -97,7 +100,10 @@ fn parse_range(s: &str) -> std::ops::RangeInclusive<usize> {
         return start..=end;
     }
     if let Some(start) = s.strip_suffix("..") {
-        return start.parse::<usize>().expect("range start")..=usize::MAX;
+        if start.is_empty() {
+            return 0..=usize::MAX;
+        }
+        return start.parse().expect("range start")..=usize::MAX;
     }
     0..=usize::MAX
 }

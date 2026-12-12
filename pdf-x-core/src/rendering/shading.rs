@@ -210,6 +210,33 @@ impl ShadingTriangle {
                 .collect(),
         )
     }
+
+    /// A near-degenerate sliver (two vertices nearly coincident, edge vectors
+    /// nearly parallel) passes the `denom.abs() < 1e-12` guard but its
+    /// barycentric containment region stretches across the plane — far-away
+    /// points can numerically land "inside" it. Per-triangle bbox pruning
+    /// cannot reproduce that behavior (found on pdfjs/issue18816: a sliver
+    /// triangle captured pixels 150 units from its vertices), so callers
+    /// accelerating the linear scan must fall back to it when any triangle
+    /// reports unstable.
+    pub fn numerically_unstable(&self) -> bool {
+        let ax = self.p0.x;
+        let ay = self.p0.y;
+        let v0x = self.p1.x - ax;
+        let v0y = self.p1.y - ay;
+        let v1x = self.p2.x - ax;
+        let v1y = self.p2.y - ay;
+        let d00 = v0x * v0x + v0y * v0y;
+        let d01 = v0x * v1x + v0y * v1y;
+        let d11 = v1x * v1x + v1y * v1y;
+        let denom = d00 * d11 - d01 * d01;
+        let scale = d00
+            .abs()
+            .max(d01.abs())
+            .max(d11.abs())
+            .max(f64::MIN_POSITIVE);
+        denom.abs() <= 1e-7 * scale
+    }
 }
 
 /// A 1-in -> N-out function used by shadings.
@@ -982,7 +1009,7 @@ impl Shading {
         }
     }
 
-    fn background_rgba(&self) -> Option<(u8, u8, u8, u8)> {
+    pub fn background_rgba(&self) -> Option<(u8, u8, u8, u8)> {
         self.background
             .as_ref()
             .map(|components| self.color_space.to_rgba(components))

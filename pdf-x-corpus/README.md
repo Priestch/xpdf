@@ -507,6 +507,34 @@ range via the adjudicator's page-range arg. Post-fix parallel
 speedup on 16 threads: freeculture 4.3x / tracemonkey 3.7x /
 issue4648 2.0x, serial == parallel == fresh byte-identical.)
 
+(Fixed 2026-12-12 (perf): **mesh shadings rasterized at
+O(canvas-pixels × triangles) — every triangle tested for every pixel**.
+5447 was the ~2min/page fixture blocking its own golden adjudication;
+gdb sampling (4/4 hits, release-prof profile with symbols since release
+strips) pinned `Shading::sample`'s TriangleMesh arm behind
+`SkiaDevice::draw_shading`'s full-canvas per-pixel walk — pdfium does
+the same page in 0.12s. pdf.js never samples the canvas:
+`display/pattern_helper.js drawTriangle` rasterizes each mesh triangle
+once over its own device bbox. Ported that shape into the tiny-skia
+device (`draw_mesh_shading`): per-triangle device bbox (+2px guard),
+the exact generic-path math per pixel (f32 inverse-CTM, f64 barycentric
+containment, function eval, to_rgba, source-over blend factored into
+`blend_shading_pixel`), a claim mask for the linear scan's
+first-hit-wins order (a first cut without the claim mask failed 11/1230
+— edge-sharing triangles blended twice; `Shading::sample` takes the
+first hit in vector order), and the constant-background pass for
+uncovered pixels only when /Background exists. 5447 p1: 92.8s→0.67s
+(139x, byte-identical output), full-24-page adjudication 43s (was
+>1800s timeout); 3622 (the other adjudication timeout, same class)
+16s. Two gate-caught subtleties: shared-edge triangles must respect
+the linear scan's first-hit-wins order (claim mask), and meshes with
+numerically-unstable sliver triangles (nearly-coincident vertices,
+|denom| ≤ 1e-7 × scale — the barycentric containment region stretches
+across the plane; issue18816's sliver #6519 captured pixels 150 units
+from its vertices) keep the generic path — pdf.js drawTriangle simply
+skips degenerates, but that changes output and deserves its own
+adjudicated fix. Corpus gate 1230/1230.)
+
 (2026-12-11 (fresh): **data-oracle audit rerun on the post-①/② tree,
 full 999-file scope** — `data_oracle_ledger_fresh.json`. Previous
 baselines covered only 279 files (ledger + `_rest` + `_serr`, from
