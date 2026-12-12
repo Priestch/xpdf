@@ -521,9 +521,10 @@ impl<'a> SkiaDevice<'a> {
             let Some(font) = self.font_cache.get(font_name) else {
                 return Ok((0.0, 0.0));
             };
-            let units_per_em = match &font.font_type {
-                FontType::TrueType { .. } => OUTLINE_UPEM,
-                FontType::Type1 { .. } => 1000.0,
+            let units_per_em = if font.is_type1() {
+                1000.0
+            } else {
+                OUTLINE_UPEM
             };
             (units_per_em, font.pdf_default_width)
         };

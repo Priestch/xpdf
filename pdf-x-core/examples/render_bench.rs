@@ -5,14 +5,25 @@
 //! ```
 //!
 //! Times `render_page_to_image` in a loop (serial) against
-//! `render_pages_to_images` (resolve serially, interpret + rasterize on
-//! `thread::scope` workers — one thread per page today). Both passes run on
+//! `render_pages_to_images` (resolve serially, interpret + rasterize on a
+//! bounded worker pool — `pdf_x_device_tinyskia::render_thread_count()`
+//! workers claiming pages from a shared cursor). Both passes run on
 //! a warm document (pages pre-resolved + serially rendered once, untimed),
 //! so the numbers isolate interpret/raster work:
 //!
 //! - serial keeps its persistent font cache (its design advantage);
-//! - parallel pays per-thread font re-parsing (`StoredFont` is not Clone —
-//!   its documented tradeoff, visible on font-heavy files).
+//! - each pool worker starts with an empty font cache and keeps it across
+//!   the pages it renders; parsed font programs and glyph outlines are
+//!   shared process-wide.
+//!
+//! Each timed pass also reports process CPU time (user + sys over all
+//! threads, exited ones included). A parallel pass that burns far more CPU
+//! than the serial one for the same pixels is contending for something
+//! (SMT siblings, memory), not doing extra work — pin it with `taskset` to
+//! tell the two apart.
+//!
+//! `PDFX_RENDER_THREADS` sets the pool size; `PDFX_BENCH_PAR_REPEAT=<n>`
+//! appends `n` untimed parallel passes (for profiling the parallel phase).
 //!
 //! Fails (exit 1) if any page's pixels differ between the two paths.
 use pdf_x_core::core::PDFDocument;
@@ -63,27 +74,42 @@ fn main() {
 
     // Serial, timed (persistent font cache is now hot — its design perk).
     let t2 = Instant::now();
+    let cpu2 = proc_cpu_seconds();
     let serial: Vec<_> = pages
         .iter()
         .map(|&i| doc.render_page_to_image(i, Some(scale)))
         .collect();
     let serial_ms = t2.elapsed().as_secs_f64() * 1e3;
+    let (su, ss) = proc_cpu_seconds();
+    let serial_cpu = su - cpu2.0 + ss - cpu2.1;
     println!(
-        "serial:  {:>8.1} ms  ({:.1} ms/page)",
+        "serial:  {:>8.1} ms  ({:.1} ms/page)  cpu {:.1}s",
         serial_ms,
-        serial_ms / n as f64
+        serial_ms / n as f64,
+        serial_cpu
     );
 
     // Parallel, timed (each worker starts with an empty font cache).
     let t3 = Instant::now();
+    let cpu3 = proc_cpu_seconds();
     let parallel = doc.render_pages_to_images(&pages, Some(scale));
     let parallel_ms = t3.elapsed().as_secs_f64() * 1e3;
+    let (pu, ps) = proc_cpu_seconds();
+    let parallel_cpu = pu - cpu3.0 + ps - cpu3.1;
+    let cpu4 = proc_cpu_seconds();
     let parallel2 = doc.render_pages_to_images(&pages, Some(scale));
+    let (p2u, p2s) = proc_cpu_seconds();
+    let parallel2_cpu = p2u - cpu4.0 + p2s - cpu4.1;
     println!(
-        "parallel:{:>8.1} ms  ({:.1} ms/page)  speedup: {:.2}x",
+        "parallel:{:>8.1} ms  ({:.1} ms/page)  speedup: {:.2}x  cpu {:.1}s = {:.1}x serial (user {:.1} sys {:.1}) [par2 cpu {:.1}s]",
         parallel_ms,
         parallel_ms / n as f64,
-        serial_ms / parallel_ms
+        serial_ms / parallel_ms,
+        parallel_cpu,
+        parallel_cpu / serial_cpu,
+        pu - cpu3.0,
+        ps - cpu3.1,
+        parallel2_cpu
     );
 
     fn diff_count(
@@ -171,10 +197,36 @@ fn main() {
         std::process::exit(1);
     }
     println!("pixels: identical on all {n} pages");
+
+    // Optional steady-state parallel passes, for profiling the parallel phase.
+    if let Some(reps) = env::var("PDFX_BENCH_PAR_REPEAT")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        for _ in 0..reps {
+            let _ = doc.render_pages_to_images(&pages, Some(scale));
+        }
+    }
 }
 
 fn num_threads() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
+}
+
+/// Process CPU time (user, sys; seconds) from /proc/self/stat — aggregates
+/// every thread, including ones that already exited.
+fn proc_cpu_seconds() -> (f64, f64) {
+    let stat = fs::read_to_string("/proc/self/stat").expect("read /proc/self/stat");
+    let fields = stat
+        .rsplit(')')
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    // fields[11]=utime, [12]=stime (0-based after the comm split), clock ticks.
+    let ut: f64 = fields[11].parse().unwrap();
+    let st: f64 = fields[12].parse().unwrap();
+    (ut / 100.0, st / 100.0)
 }

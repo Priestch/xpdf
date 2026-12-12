@@ -25,7 +25,8 @@ use pdf_x_core::core::error::{PDFError, PDFResult};
 use pdf_x_core::core::resolved_page::ResolvedPage;
 use pdf_x_core::rendering::interpret_with_scale;
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Helper trait for font arena access (type-erased cache on PDFDocument).
 trait FontCacheExt {
@@ -63,11 +64,16 @@ pub trait RenderToImage {
     /// Render multiple pages in parallel.
     ///
     /// Pages are resolved sequentially through `DocStore::resolve_page` (cache-aware,
-    /// delta → base), then interpretation + rasterization run in parallel across
-    /// threads. Each thread owns its own `Pixmap` and `SkiaDevice`; the shared
-    /// `Arc<ResolvedPage>` snapshots are `Send + Sync`.
+    /// delta → base), then interpretation + rasterization run on a bounded worker
+    /// pool ([`render_thread_count`] workers; each claims its next page from a
+    /// shared cursor, so one slow page holds up one worker, not the batch). A
+    /// worker owns its own `Pixmap` and `SkiaDevice` and keeps its `FontCache`
+    /// across the pages it renders; the shared `Arc<ResolvedPage>` snapshots are
+    /// `Send + Sync`.
     ///
-    /// Returns one result per input page index, in order.
+    /// Returns one result per input page index, in order. A page whose render
+    /// panics is reported as `Err` (in unwind builds) and its worker moves on
+    /// to the next page.
     fn render_pages_to_images(
         &mut self,
         page_indices: &[usize],
@@ -91,47 +97,207 @@ impl RenderToImage for PDFDocument {
         page_indices: &[usize],
         scale: Option<f32>,
     ) -> Vec<PDFResult<(u32, u32, Vec<u8>)>> {
-        if page_indices.is_empty() {
-            return Vec::new();
-        }
-
-        // Phase 1: resolve all pages sequentially (needs &mut self for DocStore).
+        // Resolve all pages sequentially (needs &mut self for DocStore).
         let resolved: Vec<PDFResult<Arc<ResolvedPage>>> = page_indices
             .iter()
             .map(|&idx| self.resolve_page(idx))
             .collect();
-
-        // Phase 2: interpret + rasterize in parallel.
-        // Each thread gets its own font cache (empty — fonts are parsed per-thread
-        // on first use). The persistent cache on PDFDocument benefits the common
-        // sequential `render_page_to_image` path; parallel rendering re-parses
-        // because StoredFont (ttf_parser::Face) is not Clone.
-        let results: Vec<PDFResult<(u32, u32, Vec<u8>)>> = std::thread::scope(|s| {
-            let handles: Vec<_> = resolved
-                .into_iter()
-                .map(|r| {
-                    s.spawn(move || {
-                        let mut local_cache = FontCache::new();
-                        match r {
-                            Ok(page) => render_resolved_page(&page, scale, &mut local_cache),
-                            Err(e) => Err(e),
-                        }
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("render thread panicked"))
-                .collect()
-        });
-
-        results
+        render_resolved_pages(&resolved, scale)
     }
 }
 
+/// One rendered page: `(width, height)` in pixels, then row-major RGBA.
+type PagePixels = (u32, u32, Vec<u8>);
+
+/// Interpret + rasterize resolved snapshots on a bounded worker pool — the
+/// parallel half of [`RenderToImage::render_pages_to_images`], over immutable
+/// pages (no document access, so a shell can call it without its doc lock).
+///
+/// Each worker claims its next page from a shared cursor and publishes it
+/// into its result slot as soon as it finishes. A render that panics is
+/// caught at the page boundary — `thread::scope` would otherwise unwind the
+/// caller — and reported as `Err`, and the worker carries on; only that one
+/// page is lost. (`panic = "abort"` builds cannot catch it, as for the
+/// serial path.)
+pub fn render_resolved_pages(
+    resolved: &[PDFResult<Arc<ResolvedPage>>],
+    scale: Option<f32>,
+) -> Vec<PDFResult<(u32, u32, Vec<u8>)>> {
+    render_on_pool(resolved, scale, render_thread_count())
+}
+
+/// [`render_resolved_pages`] on exactly `workers` threads.
+fn render_on_pool(
+    resolved: &[PDFResult<Arc<ResolvedPage>>],
+    scale: Option<f32>,
+    workers: usize,
+) -> Vec<PDFResult<PagePixels>> {
+    render_on_pool_with(resolved, workers, |_i, page, font_cache| {
+        render_resolved_page(page, scale, font_cache)
+    })
+}
+
+/// Core pool loop, parameterized by the per-page render function so tests can
+/// inject a panic without a process-wide static seam.
+fn render_on_pool_with<F>(
+    resolved: &[PDFResult<Arc<ResolvedPage>>],
+    workers: usize,
+    render_one: F,
+) -> Vec<PDFResult<PagePixels>>
+where
+    F: Fn(usize, &ResolvedPage, &mut FontCache) -> PDFResult<PagePixels> + Sync,
+{
+    // One slot per page, handed out up front so results are published as
+    // they complete instead of at join.
+    let slots: Vec<Mutex<Option<PDFResult<PagePixels>>>> =
+        resolved.iter().map(|_| Mutex::new(None)).collect();
+    if slots.is_empty() {
+        return Vec::new();
+    }
+    let workers = workers.max(1).min(slots.len());
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let (next, slots, resolved, render_one) = (&next, &slots[..], resolved, &render_one);
+            s.spawn(move || {
+                // One cache per worker, kept across its pages: per-object PDF
+                // font state (/Widths, /CIDToGIDMap, …) is re-read only when a
+                // font lands on a worker that has not seen it yet, while the
+                // parsed programs and glyph outlines are shared process-wide
+                // (`skia_device::font_program`).
+                let mut font_cache = FontCache::new();
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(slot) = slots.get(i) else {
+                        break;
+                    };
+                    let result = match &resolved[i] {
+                        Err(e) => Err(e.clone()),
+                        Ok(page) => {
+                            let render =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    render_one(i, page, &mut font_cache)
+                                }));
+                            match render {
+                                Ok(result) => result,
+                                Err(payload) => {
+                                    // A panic can leave a font entry
+                                    // half-configured (loaded, `/Widths` not
+                                    // yet applied); drop this worker's
+                                    // per-object state so later pages rebuild
+                                    // it rather than draw with it.
+                                    font_cache.clear();
+                                    Err(PDFError::Generic(format!(
+                                        "render thread panicked on page {i}: {}",
+                                        panic_message(payload.as_ref())
+                                    )))
+                                }
+                            }
+                        }
+                    };
+                    *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result);
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .expect("every page slot is filled: a claimed index is always stored by its worker")
+        })
+        .collect()
+}
+
+/// Text of a caught panic payload (the `&str` / `String` forms the panic
+/// macros produce).
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_owned()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+/// Default number of render workers: one per **physical** core.
+///
+/// Rasterizing a page streams whole-page buffers (pixmap, clip and soft
+/// masks), and on that workload SMT pairing is a net loss: with two workers
+/// on the two siblings of one core each runs at under half its solo speed, so
+/// the pair gets through less than one worker alone did while burning twice
+/// the CPU. Measured on 8C/16T Tiger Lake with this pool, pdfjs/issue1709
+/// (32 pages): 8 workers spread over the physical cores render in 211 ms —
+/// 5.6x serial for 1.2x its CPU time; the same 8 workers confined to 4 cores
+/// x 2 siblings take 407 ms at 2.5x; 16 workers (one per logical CPU) take
+/// 365 ms at 3.8x. Left unpinned, the Linux scheduler put up to 8 workers on
+/// 8 distinct cores by itself (211 ms vs 216 ms pinned), so no affinity is
+/// set.
+///
+/// The physical-core count comes from Linux sysfs; where that is unavailable
+/// the logical count is used. `PDFX_RENDER_THREADS` (a positive integer)
+/// overrides both.
+pub fn render_thread_count() -> usize {
+    if let Some(n) = std::env::var_os("PDFX_RENDER_THREADS")
+        .and_then(|v| v.into_string().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+    {
+        return n;
+    }
+    // `available_parallelism` already honors the affinity mask and any cgroup
+    // CPU quota, so it stays the upper bound.
+    let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
+    static PHYSICAL: OnceLock<Option<usize>> = OnceLock::new();
+    PHYSICAL
+        .get_or_init(physical_core_count)
+        .unwrap_or(logical)
+        .min(logical)
+        .max(1)
+}
+
+/// Distinct SMT sibling groups among the CPUs this process may run on
+/// (Linux sysfs); `None` where that information is unavailable.
+fn physical_core_count() -> Option<usize> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let allowed_line = status
+        .lines()
+        .find(|line| line.starts_with("Cpus_allowed_list:"))?;
+    let allowed = parse_cpu_list(allowed_line.split_once(':')?.1.trim())?;
+    let mut groups: Vec<Vec<u32>> = Vec::new();
+    for cpu in &allowed {
+        let siblings = std::fs::read_to_string(format!(
+            "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+        ))
+        .ok()?;
+        let mut group: Vec<u32> = parse_cpu_list(siblings.trim())?
+            .into_iter()
+            .filter(|sibling| allowed.contains(sibling))
+            .collect();
+        group.sort_unstable();
+        if !group.is_empty() && !groups.contains(&group) {
+            groups.push(group);
+        }
+    }
+    (!groups.is_empty()).then_some(groups.len())
+}
+
+/// Parse a sysfs CPU list such as `0-3,8`.
+fn parse_cpu_list(list: &str) -> Option<Vec<u32>> {
+    let mut cpus = Vec::new();
+    for part in list.split(',') {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        let (first, last): (u32, u32) = (first.trim().parse().ok()?, last.trim().parse().ok()?);
+        cpus.extend(first..=last);
+    }
+    Some(cpus)
+}
+
 /// The type stored in PDFDocument's `font_cache`: parsed fonts keyed by
-/// resource name, persisting across renders so Type1/CFF parsing only
-/// happens once per font.
+/// `name@obj.gen` (resource name + font object identity), persisting across
+/// renders so font setup only happens once per font object.
 pub type FontCache = std::collections::HashMap<String, skia_device::StoredFont>;
 
 /// A render decoupled from the live document (Phase E).
@@ -140,9 +306,10 @@ pub type FontCache = std::collections::HashMap<String, skia_device::StoredFont>;
 /// shell can stop holding its document lock across renders: resolve under a
 /// short lock (an `Arc` clone on cache hit), drop it, then render here.
 /// Sessions render concurrently with each other and with document mutation;
-/// each session parses its fonts on first use — the same tradeoff
-/// [`RenderToImage::render_pages_to_images`] makes per thread. A
-/// long-lived worker session keeps its cache warm across its renders.
+/// each session keeps its own per-object font state across its renders, while
+/// the parsed font programs and glyph outlines are shared process-wide
+/// (`skia_device::font_program`) — the same split the
+/// [`render_resolved_pages`] worker pool uses.
 ///
 /// Byte-identical to the doc-locked [`RenderToImage::render_page_to_image`]
 /// path: both funnel into the same [`render_resolved_page`].
@@ -243,4 +410,89 @@ fn render_resolved_page(
     let pixels = pixmap.data().to_vec();
 
     Ok((width, height, pixels))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_basicapi() -> Option<PDFDocument> {
+        let bytes = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../tests/fixtures/pdfs/basicapi.pdf"),
+        )
+        .ok()?;
+        PDFDocument::open(bytes).ok()
+    }
+
+    fn pixels(result: &PDFResult<(u32, u32, Vec<u8>)>) -> (u32, u32, &[u8]) {
+        let (w, h, data) = result.as_ref().expect("page renders");
+        (*w, *h, data.as_slice())
+    }
+
+    #[test]
+    fn pool_matches_serial_for_every_worker_count() {
+        let Some(mut doc) = open_basicapi() else {
+            eprintln!("skipping: basicapi.pdf fixture not present");
+            return;
+        };
+        let n = doc.page_count().expect("page count") as usize;
+        let scale = Some(1.5);
+        let serial: Vec<_> = (0..n).map(|i| doc.render_page_to_image(i, scale)).collect();
+        let resolved: Vec<_> = (0..n).map(|i| doc.resolve_page(i)).collect();
+
+        // Worker counts that do and do not divide the page count.
+        for workers in [1, 2, 3, 16] {
+            let pooled = render_on_pool(&resolved, scale, workers);
+            assert_eq!(pooled.len(), n, "one result per page, in order");
+            for i in 0..n {
+                assert_eq!(
+                    pixels(&pooled[i]),
+                    pixels(&serial[i]),
+                    "page {i} with {workers} workers"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pool_reports_a_panicking_page_and_keeps_rendering() {
+        let Some(mut doc) = open_basicapi() else {
+            eprintln!("skipping: basicapi.pdf fixture not present");
+            return;
+        };
+        let n = doc.page_count().expect("page count") as usize;
+        let scale = Some(1.0);
+        let resolved: Vec<_> = (0..n).map(|i| doc.resolve_page(i)).collect();
+        let bad = n / 2;
+        // One worker, so every page after `bad` is rendered by the worker
+        // that caught the panic, on the font cache it cleared afterwards.
+        let pooled = render_on_pool_with(&resolved, 1, |i, page, font_cache| {
+            if i == bad {
+                panic!("test-injected render panic on page {i}");
+            }
+            render_resolved_page(page, scale, font_cache)
+        });
+
+        // Returning at all is the point: `thread::scope` unwinds the caller
+        // when a scoped thread panics.
+        assert_eq!(pooled.len(), n, "one result per page");
+        match pooled[bad].as_ref() {
+            Err(PDFError::Generic(message)) => assert!(
+                message.contains("render thread panicked on page")
+                    && message.contains("test-injected render panic"),
+                "the panic text is reported, got: {message}"
+            ),
+            other => panic!("page {bad} should report Err, got {other:?}"),
+        }
+        for (i, result) in pooled.iter().enumerate() {
+            if i != bad {
+                assert_eq!(
+                    pixels(result),
+                    pixels(&doc.render_page_to_image(i, scale)),
+                    "page {i} alongside a panicking page"
+                );
+            }
+        }
+    }
 }

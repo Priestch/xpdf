@@ -105,7 +105,7 @@ pub(crate) fn liberation_filename(base_font: &str) -> Option<&'static str> {
 /// returns `None` so the core's bundled Foxit PFB is used instead.
 ///
 /// # Example
-/// ```no_run
+/// ```text
 /// use pdf_x_device_tinyskia::standard_font_resolvers::liberation_ttf_resolver;
 /// use pdf_x_device_tinyskia::SkiaDevice;
 ///

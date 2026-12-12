@@ -20,6 +20,7 @@ use tiny_skia::{
 use ttf_parser::OutlineBuilder;
 
 mod font;
+mod font_program;
 mod image;
 mod offscreen;
 mod path;
@@ -29,6 +30,8 @@ pub mod standard_font_resolvers;
 mod state;
 mod text;
 mod type3;
+
+use font_program::{FontProgram, FontType};
 
 // --- Conversion helpers ---
 
@@ -636,12 +639,14 @@ impl Default for SkiaGraphicsState {
     }
 }
 
-/// Font data storage with Arc for shared ownership
+/// Font entry for one PDF font object: the shared parsed
+/// [`FontProgram`] (deduplicated by bytes — see `font_program.rs`) plus the
+/// per-object PDF state the resource dict layers on top of it.
 pub struct StoredFont {
-    /// The font data (kept alive to satisfy 'static requirement)
-    _data: Arc<Vec<u8>>,
-    /// Font type (TrueType or Type1)
-    font_type: FontType,
+    /// The parsed program (faces + glyph-path caches), shared across PDF
+    /// font objects with identical bytes + custom encoding, and across
+    /// render threads.
+    program: Arc<FontProgram>,
     /// Optional PDF width table (character code/CID -> width in 1/1000 text-space units).
     /// See PDF 32000-1:2008 §9.7.4.3 (`/W`, `/DW`).
     pdf_widths: Option<Vec<f32>>,
@@ -651,14 +656,6 @@ pub struct StoredFont {
     /// Simple-font encoding (WinAnsi/MacRoman/…) for single-byte → Unicode mapping
     /// when outlining TrueType substitutes. Type1 uses its own glyph-name encoding.
     simple_encoding: Option<pdf_x_core::core::encoding::Encoding>,
-    /// Cached glyph outlines for Type1 fonts, keyed by byte code.
-    /// Type1 charstring → bezier Path is expensive; caching avoids re-outlining
-    /// the same glyph on every draw_text call.
-    glyph_cache: HashMap<u8, Option<tiny_skia::Path>>,
-    /// Cached glyph outlines for CID-keyed CFF fonts, keyed by CID.
-    cid_glyph_cache: HashMap<u16, Option<tiny_skia::Path>>,
-    /// Cached glyph outlines keyed by explicit TrueType glyph id.
-    gid_glyph_cache: HashMap<u16, Option<tiny_skia::Path>>,
     /// Render composite text bytes as raw big-endian CIDs/GIDs.
     raw_cid_codes: bool,
     /// Whether raw CID text uses vertical writing metrics.
@@ -681,90 +678,30 @@ pub struct StoredFont {
     native_charmap_available: bool,
 }
 
-/// Enum to hold different font types
-enum FontType {
-    /// TrueType/OpenType font (using ttf_parser and rustybuzz)
-    TrueType {
-        face: ttf_parser::Face<'static>,
-        buzz_face: rustybuzz::Face<'static>,
-    },
-    /// Type1 font (using hayro-font)
-    Type1 { font: Type1Font },
-}
-
 impl StoredFont {
-    /// Create a new stored font from data.
-    /// Uses unsafe to extend lifetime - safe because we own the data via Arc.
-    unsafe fn new(data: Vec<u8>) -> Result<Self, String> {
-        // Detect font format
-        if Type1Font::is_type1(&data) {
-            // Try Type1 font - clone data since Type1Font takes ownership
-            let font_data = data.clone();
-            Type1Font::new(font_data).map(|font| StoredFont {
-                _data: Arc::new(data),
-                font_type: FontType::Type1 { font },
-                pdf_widths: None,
-                pdf_default_width: 1000.0,
-                simple_encoding: None,
-                glyph_cache: HashMap::new(),
-                cid_glyph_cache: HashMap::new(),
-                gid_glyph_cache: HashMap::new(),
-                raw_cid_codes: false,
-                cid_vertical: false,
-                cid_dw2: (880.0, -1000.0),
-                cid_widths2: HashMap::new(),
-                cid_to_gid_map: None,
-                #[cfg(feature = "native-freetype")]
-                native_charmap_target: freetype::ffi::FT_ENCODING_UNICODE,
-                #[cfg(feature = "native-freetype")]
-                native_charmap_available: false,
-                substituted: false,
-            })
-        } else {
-            // Try TrueType font
-            let arc_data = Arc::new(data);
-
-            // Get a slice of the actual data (NOT the Vec struct!)
-            let slice: &[u8] = &arc_data;
-            let ptr = slice.as_ptr();
-            let len = slice.len();
-
-            // Extend lifetime to 'static - safe because we keep arc_data alive
-            let static_slice: &'static [u8] = unsafe { std::slice::from_raw_parts(ptr, len) };
-
-            // Try rustybuzz first (more lenient), fall back to ttf_parser
-            let buzz_face = rustybuzz::Face::from_slice(static_slice, 0)
-                .ok_or("Failed to create rustybuzz face")?;
-
-            let face = ttf_parser::Face::parse(static_slice, 0)
-                .map_err(|e| format!("Failed to parse font with ttf_parser: {:?}", e))?;
-
-            Ok(StoredFont {
-                _data: arc_data,
-                font_type: FontType::TrueType { face, buzz_face },
-                pdf_widths: None,
-                pdf_default_width: 1000.0,
-                simple_encoding: None,
-                glyph_cache: HashMap::new(),
-                cid_glyph_cache: HashMap::new(),
-                gid_glyph_cache: HashMap::new(),
-                raw_cid_codes: false,
-                cid_vertical: false,
-                cid_dw2: (880.0, -1000.0),
-                cid_widths2: HashMap::new(),
-                cid_to_gid_map: None,
-                #[cfg(feature = "native-freetype")]
-                native_charmap_target: freetype::ffi::FT_ENCODING_UNICODE,
-                #[cfg(feature = "native-freetype")]
-                native_charmap_available: false,
-                substituted: false,
-            })
+    /// Wrap a shared program with the default per-object state.
+    fn from_program(program: Arc<FontProgram>) -> Self {
+        StoredFont {
+            program,
+            pdf_widths: None,
+            pdf_default_width: 1000.0,
+            simple_encoding: None,
+            raw_cid_codes: false,
+            cid_vertical: false,
+            cid_dw2: (880.0, -1000.0),
+            cid_widths2: HashMap::new(),
+            cid_to_gid_map: None,
+            #[cfg(feature = "native-freetype")]
+            native_charmap_target: freetype::ffi::FT_ENCODING_UNICODE,
+            #[cfg(feature = "native-freetype")]
+            native_charmap_available: false,
+            substituted: false,
         }
     }
 
     /// Shape text with this font (TrueType only).
     pub fn shape(&self, text: &str) -> Option<rustybuzz::GlyphBuffer> {
-        match &self.font_type {
+        match self.program.font_type() {
             FontType::TrueType { buzz_face, .. } => {
                 let mut buffer = rustybuzz::UnicodeBuffer::new();
                 buffer.push_str(text);
@@ -786,7 +723,7 @@ impl StoredFont {
 
     /// Get the ttf_parser Face (TrueType only).
     pub fn face(&self) -> Option<&ttf_parser::Face> {
-        match &self.font_type {
+        match self.program.font_type() {
             FontType::TrueType { face, .. } => Some(face),
             FontType::Type1 { .. } => None,
         }
@@ -794,7 +731,7 @@ impl StoredFont {
 
     /// Get the Type1 font (Type1 only).
     pub fn type1_font(&self) -> Option<&Type1Font> {
-        match &self.font_type {
+        match self.program.font_type() {
             FontType::Type1 { font } => Some(font),
             FontType::TrueType { .. } => None,
         }
@@ -802,7 +739,7 @@ impl StoredFont {
 
     /// Check if this is a Type1 font
     pub fn is_type1(&self) -> bool {
-        matches!(self.font_type, FontType::Type1 { .. })
+        matches!(self.program.font_type(), FontType::Type1 { .. })
     }
 
     /// Whether this font should be rendered from raw two-byte CIDs.
@@ -813,7 +750,7 @@ impl StoredFont {
     /// Source: pdf.js fonts.js composite branch of the CIDFontType2 glyph
     /// mapping (bug 1186827, upstream fix 0a024b505).
     pub fn uses_raw_cid_codes(&self) -> bool {
-        match &self.font_type {
+        match self.program.font_type() {
             FontType::Type1 { font } => self.raw_cid_codes || font.is_cid_cff(),
             FontType::TrueType { .. } => self.raw_cid_codes,
         }
@@ -852,7 +789,7 @@ impl StoredFont {
     ) {
         self.native_charmap_target = native_charmap_target(encoding);
         self.native_charmap_available =
-            native_freetype_has_charmap(&self._data, self.native_charmap_target);
+            native_freetype_has_charmap(self.program.data(), self.native_charmap_target);
     }
 
     pub fn cid_vertical(&self) -> bool {
@@ -890,8 +827,12 @@ impl StoredFont {
 
     #[cfg(feature = "native-freetype")]
     fn native_cid_to_gid(&self, cid: u16) -> Option<u16> {
-        native_freetype_char_index(&self._data, self.native_charmap_target, cid as usize)
-            .and_then(|gid| u16::try_from(gid).ok())
+        native_freetype_char_index(
+            self.program.data(),
+            self.native_charmap_target,
+            cid as usize,
+        )
+        .and_then(|gid| u16::try_from(gid).ok())
     }
 
     #[cfg(not(feature = "native-freetype"))]
@@ -901,52 +842,21 @@ impl StoredFont {
 
     /// Get a cached glyph outline for a Type1 font byte code.
     /// Returns a cloned Path (cheap — tiny_skia::Path is internally Arc'd).
-    /// On first access, outlines the glyph via hayro-font and caches the result.
-    pub fn cached_glyph_path(&mut self, byte: u8) -> Option<tiny_skia::Path> {
-        // Check cache first.
-        if let Some(cached) = self.glyph_cache.get(&byte) {
-            return cached.clone();
-        }
-        // Outline the glyph and cache the result.
-        let path = if let FontType::Type1 { font } = &self.font_type {
-            let ch = char::from(byte);
-            let mut builder = PathBuilder::new();
-            if font.outline_glyph_char(ch, &mut builder).is_some() {
-                builder.finish()
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        self.glyph_cache.insert(byte, path.clone());
-        path
+    /// On first access, outlines the glyph via hayro-font and caches the result
+    /// in the shared program.
+    pub fn cached_glyph_path(&self, byte: u8) -> Option<tiny_skia::Path> {
+        self.program.cached_type1_glyph_path(byte)
     }
 
-    /// Get a cached glyph outline for a CID-keyed CFF font.
-    pub fn cached_cid_glyph_path(&mut self, cid: u16) -> Option<tiny_skia::Path> {
-        if let Some(cached) = self.cid_glyph_cache.get(&cid) {
-            return cached.clone();
-        }
-
-        let path = match &self.font_type {
-            FontType::Type1 { font } => {
-                // CID-keyed CFF: map via charset only (`glyph_index_by_cid`).
-                // Do NOT fall back to treating the CID as a raw GID — empty
-                // glyphs (space, CID 21 on Antenna-Bold) would then paint the
-                // unrelated glyph at that index (e.g. GID 21 = "S"), scrambling
-                // headlines such as tile_clamp_bug.pdf "24. JULI 2025".
-                // Non-CID CFF/Type1C under Identity-H uses CID==GID (PDF default).
-                // Source: hayro Type0Font::map_code + PDF 32000-1 §9.7.4.2.
-                let mut builder = PathBuilder::new();
-                let ok = if font.is_cid_cff() {
-                    font.outline_glyph_cid(cid, &mut builder).is_some()
-                } else {
-                    font.outline_glyph_cid(cid, &mut builder).is_some()
-                        || font.outline_glyph_id(cid, &mut builder).is_some()
-                };
-                if ok { builder.finish() } else { None }
-            }
+    /// Get a cached glyph outline for a CID-keyed composite font.
+    ///
+    /// The per-object CID→GID mapping (raw-CID flag, `/CIDToGIDMap`) runs
+    /// first for TrueType; the outline itself is cached at gid level in the
+    /// shared program, so identical programs share outlines across threads
+    /// and pages. CFF outlines map CID via the charset and cache at CID level.
+    pub fn cached_cid_glyph_path(&self, cid: u16) -> Option<tiny_skia::Path> {
+        match self.program.font_type() {
+            FontType::Type1 { .. } => self.program.cached_cff_cid_glyph_path(cid),
             FontType::TrueType { face, .. } => {
                 // Prefer explicit /CIDToGIDMap, then native charmap fallback for
                 // non-identity fonts. When raw CID codes are enabled (Identity
@@ -968,63 +878,14 @@ impl StoredFont {
                         })
                         .unwrap_or(cid)
                 };
-                let n_glyphs = face.number_of_glyphs();
-                if gid == 0 || gid >= n_glyphs {
-                    None
-                } else {
-                    // Prefer skrifa (1000-em space, with TT interpreter when
-                    // required); fall back to ttf_parser scaled into the same
-                    // 1000-em space so placement can always use upem=1000.
-                    let font_bytes = self._data.as_ref();
-                    let face_upem = face.units_per_em() as f32;
-                    outline_truetype_glyph_skrifa(font_bytes, gid)
-                        .or_else(|| outline_truetype_glyph_ttf_parser_1000(face, gid, face_upem))
-                }
+                self.program.cached_gid_glyph_path(gid)
             }
-        };
-
-        self.cid_glyph_cache.insert(cid, path.clone());
-        path
+        }
     }
 
     /// Get a cached glyph outline by explicit glyph id.
-    pub fn cached_gid_glyph_path(&mut self, glyph_id: u16) -> Option<tiny_skia::Path> {
-        if let Some(cached) = self.gid_glyph_cache.get(&glyph_id) {
-            return cached.clone();
-        }
-
-        let path = match &self.font_type {
-            FontType::TrueType { face, .. } => {
-                let n_glyphs = face.number_of_glyphs();
-                if glyph_id == 0 || glyph_id >= n_glyphs {
-                    None
-                } else {
-                    let font_bytes = self._data.as_ref();
-                    let face_upem = face.units_per_em() as f32;
-                    outline_truetype_glyph_skrifa(font_bytes, glyph_id).or_else(|| {
-                        outline_truetype_glyph_ttf_parser_1000(face, glyph_id, face_upem)
-                    })
-                }
-            }
-            FontType::Type1 { font } => {
-                let mut builder = PathBuilder::new();
-                if font.outline_glyph_id(glyph_id, &mut builder).is_some() {
-                    builder.finish()
-                } else {
-                    None
-                }
-            }
-        };
-
-        self.gid_glyph_cache.insert(glyph_id, path.clone());
-        path
-    }
-
-    /// Set custom encoding for simple fonts.
-    pub fn set_custom_encoding(&mut self, encoding: std::collections::HashMap<u8, String>) {
-        if let FontType::Type1 { font } = &mut self.font_type {
-            font.set_custom_encoding(encoding);
-        }
+    pub fn cached_gid_glyph_path(&self, glyph_id: u16) -> Option<tiny_skia::Path> {
+        self.program.cached_gid_glyph_path(glyph_id)
     }
 
     /// Set PDF character widths (from /FirstChar + /Widths or CID `/W` + `/DW`).
@@ -1130,7 +991,7 @@ impl StoredFont {
         if self.pdf_widths.is_some() || self.raw_cid_codes {
             return;
         }
-        let FontType::TrueType { face, .. } = &self.font_type else {
+        let FontType::TrueType { face, .. } = self.program.font_type() else {
             return;
         };
         let upem = face.units_per_em() as f32;
@@ -2176,26 +2037,26 @@ impl<'a> SkiaDevice<'a> {
         data: Vec<u8>,
         encoding: Option<&pdf_x_core::core::parser::PDFObject>,
     ) -> PDFResult<()> {
-        // SAFETY: The StoredFont keeps the Arc<Vec<u8>> alive,
-        // so the extended lifetime is safe
-        let mut font = unsafe {
-            StoredFont::new(data)
-                .map_err(|e| PDFError::Generic(format!("Failed to load font: {}", e)))?
-        };
+        // The custom `/Encoding` dictionary is part of the program identity
+        // (it bakes byte→glyph-name mapping into Type1 fonts), so parse it
+        // before fetching the shared program.
+        let custom_encoding = encoding.and_then(parse_encoding_dictionary);
+        #[cfg(feature = "debug-logging")]
+        if let Some(map) = &custom_encoding {
+            eprintln!(
+                "DEBUG: Setting custom encoding for font '{}' with {} entries",
+                name,
+                map.len()
+            );
+        }
 
-        // Parse and set custom encoding if provided
+        let program = font_program::shared_font_program(data, custom_encoding.as_ref())
+            .map_err(|e| PDFError::Generic(format!("Failed to load font: {}", e)))?;
+        let mut font = StoredFont::from_program(program);
+
+        // Named / dictionary encodings for simple fonts (MacRoman, WinAnsi, …).
         if let Some(enc_obj) = encoding {
-            // Named / dictionary encodings for simple fonts (MacRoman, WinAnsi, …).
             font.simple_encoding = pdf_x_core::core::encoding::Encoding::from_pdf_object(enc_obj);
-            if let Some(encoding_map) = parse_encoding_dictionary(enc_obj) {
-                #[cfg(feature = "debug-logging")]
-                eprintln!(
-                    "DEBUG: Setting custom encoding for font '{}' with {} entries",
-                    name,
-                    encoding_map.len()
-                );
-                font.set_custom_encoding(encoding_map);
-            }
         }
         #[cfg(feature = "native-freetype")]
         font.select_native_charmap(encoding);
