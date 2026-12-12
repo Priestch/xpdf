@@ -119,7 +119,7 @@ impl<'a> SkiaDevice<'a> {
                     let final_transform = full_text.post_concat(ctm);
                     let clip_mask = self.get_clip_mask();
 
-                    self.paint_text_path(&path, paint, final_transform, ctm, clip_mask.as_ref());
+                    self.paint_text_path(&path, paint, final_transform, ctm, clip_mask.as_deref());
                 }
 
                 return Ok(total_rendered_width);
@@ -211,7 +211,7 @@ impl<'a> SkiaDevice<'a> {
                     );
                     let final_transform = full_text.post_concat(ctm);
                     let clip_mask = self.get_clip_mask();
-                    self.paint_text_path(&path, paint, final_transform, ctm, clip_mask.as_ref());
+                    self.paint_text_path(&path, paint, final_transform, ctm, clip_mask.as_deref());
                 }
 
                 return Ok(total_rendered_width);
@@ -320,7 +320,7 @@ impl<'a> SkiaDevice<'a> {
                     final_transform
                 );
 
-                self.paint_text_path(&path, paint, final_transform, ctm, clip_mask.as_ref());
+                self.paint_text_path(&path, paint, final_transform, ctm, clip_mask.as_deref());
             }
 
             return Ok(total_rendered_width);
@@ -471,7 +471,7 @@ impl<'a> SkiaDevice<'a> {
                 final_transform
             );
 
-            self.paint_text_path(&path, paint, final_transform, ctm, clip_mask.as_ref());
+            self.paint_text_path(&path, paint, final_transform, ctm, clip_mask.as_deref());
 
             #[cfg(feature = "debug-logging")]
             eprintln!("DEBUG: Text path drawn to pixmap");
@@ -589,7 +589,7 @@ impl<'a> SkiaDevice<'a> {
             let final_transform = full_text.post_concat(ctm);
             let clip_mask = self.get_clip_mask();
 
-            self.paint_text_path(&path, paint, final_transform, ctm, clip_mask.as_ref());
+            self.paint_text_path(&path, paint, final_transform, ctm, clip_mask.as_deref());
         }
 
         Ok((0.0, total_advance_user))
@@ -706,7 +706,7 @@ impl<'a> SkiaDevice<'a> {
             let final_transform = full_text.post_concat(ctm);
             let clip_mask = self.get_clip_mask();
 
-            self.paint_text_path(&path, paint, final_transform, ctm, clip_mask.as_ref());
+            self.paint_text_path(&path, paint, final_transform, ctm, clip_mask.as_deref());
         }
 
         if run.vertical {
@@ -976,10 +976,11 @@ impl<'a> SkiaDevice<'a> {
             if let Some(mut mask) = Mask::new(self.pixmap.width(), self.pixmap.height()) {
                 mask.fill_path(&path, SkiaFillRule::Winding, false, Transform::identity());
 
-                self.current_state_mut().clip_mask = match self.current_state().clip_mask.as_ref() {
-                    Some(existing) => intersect_masks(existing, &mask),
-                    None => Some(mask),
+                let next = match self.current_state().clip_mask.as_deref() {
+                    Some(existing) => intersect_masks(existing, &mask).map(Arc::new),
+                    None => Some(Arc::new(mask)),
                 };
+                self.current_state_mut().set_clip_mask(next);
             }
         }
 

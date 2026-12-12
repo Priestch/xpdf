@@ -317,7 +317,7 @@ impl<'a> SkiaDevice<'a> {
                     &sk_paint,
                     to_skia_fill_rule(fill_rule),
                     raster_transform,
-                    clip_mask.as_ref(),
+                    clip_mask.as_deref(),
                 );
             }
             PathDrawMode::Stroke => {
@@ -327,7 +327,7 @@ impl<'a> SkiaDevice<'a> {
                     &sk_paint,
                     &sk_stroke,
                     raster_transform,
-                    clip_mask.as_ref(),
+                    clip_mask.as_deref(),
                 );
             }
             PathDrawMode::FillStroke(fill_rule) => {
@@ -336,7 +336,7 @@ impl<'a> SkiaDevice<'a> {
                     &sk_paint,
                     to_skia_fill_rule(fill_rule),
                     raster_transform,
-                    clip_mask.as_ref(),
+                    clip_mask.as_deref(),
                 );
                 let sk_stroke = build_stroke();
                 self.pixmap.stroke_path(
@@ -344,7 +344,7 @@ impl<'a> SkiaDevice<'a> {
                     &sk_paint,
                     &sk_stroke,
                     raster_transform,
-                    clip_mask.as_ref(),
+                    clip_mask.as_deref(),
                 );
             }
         }
@@ -393,13 +393,14 @@ impl<'a> SkiaDevice<'a> {
             if self.current_state().clip_empty {
                 return Ok(());
             }
-            self.current_state_mut().clip_mask = match self.current_state().clip_mask.as_ref() {
-                Some(existing) => intersect_masks(existing, &mask),
-                None => Some(mask),
+            let next = match self.current_state().clip_mask.as_deref() {
+                Some(existing) => intersect_masks(existing, &mask).map(Arc::new),
+                None => Some(Arc::new(mask)),
             };
+            self.current_state_mut().set_clip_mask(next);
         } else {
             // If mask creation failed, just don't clip
-            self.current_state_mut().clip_mask = None;
+            self.current_state_mut().set_clip_mask(None);
         }
 
         Ok(())
@@ -427,7 +428,7 @@ impl<'a> SkiaDevice<'a> {
         let transform = self.current_state().transform;
         let (path, raster_transform) = guard_band_device_path(&path, transform);
         let Some(mut stroke_pixmap) = Pixmap::new(self.pixmap.width(), self.pixmap.height()) else {
-            self.current_state_mut().clip_mask = None;
+            self.current_state_mut().set_clip_mask(None);
             return Ok(());
         };
 
@@ -451,7 +452,7 @@ impl<'a> SkiaDevice<'a> {
         if self.current_state().clip_empty {
             return Ok(());
         }
-        self.current_state_mut().clip_mask = match self.current_state().clip_mask.as_ref() {
+        let next = match self.current_state().clip_mask.as_deref() {
             Some(existing) => {
                 if existing.width() == stroke_mask.width()
                     && existing.height() == stroke_mask.height()
@@ -467,12 +468,14 @@ impl<'a> SkiaDevice<'a> {
                         tiny_skia::IntSize::from_wh(existing.width(), existing.height())
                             .ok_or(PDFError::Generic("Invalid clip mask size".into()))?,
                     )
+                    .map(Arc::new)
                 } else {
-                    Some(stroke_mask)
+                    Some(Arc::new(stroke_mask))
                 }
             }
-            None => Some(stroke_mask),
+            None => Some(Arc::new(stroke_mask)),
         };
+        self.current_state_mut().set_clip_mask(next);
 
         Ok(())
     }

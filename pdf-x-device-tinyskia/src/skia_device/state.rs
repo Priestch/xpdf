@@ -94,11 +94,11 @@ impl<'a> SkiaDevice<'a> {
 
     pub(super) fn set_soft_mask(&mut self, mask: Option<(&[u8], u32, u32)>) -> PDFResult<()> {
         match mask {
-            None => self.current_state_mut().soft_mask = None,
+            None => self.current_state_mut().set_soft_mask(None),
             Some((data, w, h)) => {
                 if let Some(size) = tiny_skia::IntSize::from_wh(w, h) {
                     if let Some(m) = Mask::from_vec(data.to_vec(), size) {
-                        self.current_state_mut().soft_mask = Some(m);
+                        self.current_state_mut().set_soft_mask(Some(Arc::new(m)));
                     }
                 }
             }

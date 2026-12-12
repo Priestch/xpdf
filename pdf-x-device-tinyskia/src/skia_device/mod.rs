@@ -607,16 +607,54 @@ fn decode_be_cids(text_bytes: &[u8]) -> Vec<u16> {
 #[derive(Clone)]
 struct SkiaGraphicsState {
     transform: Transform,
-    clip_mask: Option<Mask>,
+    clip_mask: Option<Arc<Mask>>,
     /// Set when a degenerate path clipped to the EMPTY region (pdf.js bug
-    /// 1791583 `m W n`). Drawing under an empty clip is skipped outright —
-    /// installing a full all-zero Mask instead makes get_clip_mask() clone
-    /// and pixel-min it on every subsequent draw call, which is quadratic
-    /// on stroke-heavy pages (thousands of degenerate clips × 100k+ pixels).
+    /// 1791583 `m W n`). Drawing under an empty clip is skipped outright.
     clip_empty: bool,
     blend_mode: BlendMode,
-    soft_mask: Option<Mask>,
+    soft_mask: Option<Arc<Mask>>,
+    /// Cached `min(clip_mask, soft_mask)` (or whichever mask is active),
+    /// recomputed only when `clip_mask` or `soft_mask` changes so every draw
+    /// call and `save_state` (`q`) takes an O(1) `Arc::clone` instead of
+    /// copying a full-canvas `Mask`.
+    effective_mask: Option<Arc<Mask>>,
     opacity: f32,
+}
+
+impl SkiaGraphicsState {
+    fn set_clip_mask(&mut self, mask: Option<Arc<Mask>>) {
+        self.clip_mask = mask;
+        self.recompute_effective_mask();
+    }
+
+    fn set_soft_mask(&mut self, mask: Option<Arc<Mask>>) {
+        self.soft_mask = mask;
+        self.recompute_effective_mask();
+    }
+
+    fn recompute_effective_mask(&mut self) {
+        self.effective_mask = match (&self.clip_mask, &self.soft_mask) {
+            (Some(c), Some(s)) => {
+                if c.width() == s.width() && c.height() == s.height() {
+                    let combined: Vec<u8> = c
+                        .data()
+                        .iter()
+                        .zip(s.data().iter())
+                        .map(|(&a, &b)| a.min(b))
+                        .collect();
+                    tiny_skia::IntSize::from_wh(c.width(), c.height())
+                        .and_then(|sz| Mask::from_vec(combined, sz))
+                        .map(Arc::new)
+                        .or_else(|| Some(Arc::clone(c)))
+                } else {
+                    Some(Arc::clone(c))
+                }
+            }
+            (Some(c), None) => Some(Arc::clone(c)),
+            (None, Some(s)) => Some(Arc::clone(s)),
+            (None, None) => None,
+        };
+    }
 }
 
 #[derive(Clone)]
@@ -634,6 +672,7 @@ impl Default for SkiaGraphicsState {
             clip_empty: false,
             blend_mode: BlendMode::Normal,
             soft_mask: None,
+            effective_mask: None,
             opacity: 1.0,
         }
     }
@@ -2116,31 +2155,8 @@ impl<'a> SkiaDevice<'a> {
         self.state_stack.last_mut().unwrap()
     }
 
-    fn get_clip_mask(&self) -> Option<Mask> {
-        let clip = self.current_state().clip_mask.clone();
-        let soft = self.current_state().soft_mask.clone();
-        match (clip, soft) {
-            (Some(c), Some(s)) => {
-                // Combine clip + soft mask: pixel-wise minimum
-                if c.width() == s.width() && c.height() == s.height() {
-                    let combined: Vec<u8> = c
-                        .data()
-                        .iter()
-                        .zip(s.data().iter())
-                        .map(|(&a, &b)| a.min(b))
-                        .collect();
-                    Mask::from_vec(
-                        combined,
-                        tiny_skia::IntSize::from_wh(c.width(), c.height())?,
-                    )
-                } else {
-                    Some(c) // Fallback: use clip only if sizes mismatch
-                }
-            }
-            (Some(c), None) => Some(c),
-            (None, Some(s)) => Some(s),
-            (None, None) => None,
-        }
+    fn get_clip_mask(&self) -> Option<Arc<Mask>> {
+        self.current_state().effective_mask.clone()
     }
 
     fn paint_text_path(

@@ -446,7 +446,7 @@ impl<'a> SkiaDevice<'a> {
             image_pixmap.as_ref(),
             &pixmap_paint,
             adjusted_transform,
-            clip_mask.as_ref(),
+            clip_mask.as_deref(),
         );
 
         Ok(())

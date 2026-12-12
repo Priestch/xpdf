@@ -119,7 +119,7 @@ impl<'a> SkiaDevice<'a> {
             layer.as_ref(),
             &paint,
             Transform::identity(),
-            clip_mask.as_ref(),
+            clip_mask.as_deref(),
         );
 
         Ok(())

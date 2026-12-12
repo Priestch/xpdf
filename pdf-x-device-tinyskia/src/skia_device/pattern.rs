@@ -54,7 +54,7 @@ impl<'a> SkiaDevice<'a> {
             self.current_state().transform,
         );
         let clip_mask = self.get_clip_mask();
-        let combined_mask = match clip_mask.as_ref() {
+        let combined_mask = match clip_mask.as_deref() {
             Some(clip) => intersect_masks(&path_mask, clip),
             None => Some(path_mask),
         };
