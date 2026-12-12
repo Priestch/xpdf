@@ -77,6 +77,8 @@ cargo test --lib                  # library tests
 cargo test <name>                 # single test
 cargo test --test rendering_tests --features pdf-x-core/rendering   # viewer/render tests
 cargo check                       # type-check without building
+scripts/check_wasm.sh             # WASM-clean guard: core + device build for wasm32,
+                                  # dep tree free of rayon/tokio/crossbeam/parking_lot
 cargo fmt && cargo clippy         # format + lint
 ```
 
