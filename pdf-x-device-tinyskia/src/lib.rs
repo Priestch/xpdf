@@ -26,7 +26,7 @@ use pdf_x_core::core::resolved_page::ResolvedPage;
 use pdf_x_core::rendering::interpret_with_scale;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 /// Helper trait for font arena access (type-erased cache on PDFDocument).
 trait FontCacheExt {
@@ -61,15 +61,16 @@ pub trait RenderToImage {
         scale: Option<f32>,
     ) -> PDFResult<(u32, u32, Vec<u8>)>;
 
-    /// Render multiple pages in parallel.
+    /// Render multiple pages in parallel, returning every rendered RGBA buffer.
     ///
-    /// Pages are resolved sequentially through `DocStore::resolve_page` (cache-aware,
-    /// delta → base), then interpretation + rasterization run on a bounded worker
-    /// pool ([`render_thread_count`] workers; each claims its next page from a
-    /// shared cursor, so one slow page holds up one worker, not the batch). A
-    /// worker owns its own `Pixmap` and `SkiaDevice` and keeps its `FontCache`
-    /// across the pages it renders; the shared `Arc<ResolvedPage>` snapshots are
-    /// `Send + Sync`.
+    /// Built on [`render_pages_streaming`](Self::render_pages_streaming): page
+    /// resolution overlaps with rendering over a bounded queue (`O(workers)`
+    /// `ResolvedPage` snapshots live at once), and each worker keeps its
+    /// `FontCache` across the pages it renders. Because this method returns all
+    /// pixel buffers together, output memory still scales with
+    /// `page_indices.len()`; callers writing pages to disk or a stream should
+    /// prefer [`render_pages_streaming`](Self::render_pages_streaming) so RGBA
+    /// buffers are dropped as each page finishes.
     ///
     /// Returns one result per input page index, in order. A page whose render
     /// panics is reported as `Err` (in unwind builds) and its worker moves on
@@ -79,6 +80,26 @@ pub trait RenderToImage {
         page_indices: &[usize],
         scale: Option<f32>,
     ) -> Vec<PDFResult<(u32, u32, Vec<u8>)>>;
+
+    /// Stream-render multiple pages in parallel with bounded memory.
+    ///
+    /// The calling thread resolves pages sequentially through
+    /// `DocStore::resolve_page` into a bounded queue (`O(workers)` slots) while
+    /// [`render_thread_count`] workers pull snapshots, interpret + rasterize,
+    /// and pass each finished page immediately to `on_page(seq_index,
+    /// page_index, result)` on the worker thread. Both `ResolvedPage` snapshots
+    /// and rendered RGBA buffers stay bounded to `O(workers)` — a caller that
+    /// encodes and writes each page inside `on_page` drops the RGBA buffer
+    /// before that worker claims its next page, and overlaps resolve, render,
+    /// and encoding across all workers.
+    ///
+    /// Pages may reach `on_page` in any order; `seq_index` is the position in
+    /// `page_indices` and `page_index` is `page_indices[seq_index]`. A panic
+    /// during rendering is caught at the page boundary (in unwind builds), the
+    /// worker's `FontCache` is cleared, and `Err` is delivered to `on_page`.
+    fn render_pages_streaming<F>(&mut self, page_indices: &[usize], scale: Option<f32>, on_page: F)
+    where
+        F: Fn(usize, usize, PDFResult<(u32, u32, Vec<u8>)>) + Sync;
 }
 
 impl RenderToImage for PDFDocument {
@@ -97,17 +118,110 @@ impl RenderToImage for PDFDocument {
         page_indices: &[usize],
         scale: Option<f32>,
     ) -> Vec<PDFResult<(u32, u32, Vec<u8>)>> {
-        // Resolve all pages sequentially (needs &mut self for DocStore).
-        let resolved: Vec<PDFResult<Arc<ResolvedPage>>> = page_indices
-            .iter()
-            .map(|&idx| self.resolve_page(idx))
-            .collect();
-        render_resolved_pages(&resolved, scale)
+        if page_indices.is_empty() {
+            return Vec::new();
+        }
+        let slots: Vec<Mutex<Option<PDFResult<PagePixels>>>> =
+            page_indices.iter().map(|_| Mutex::new(None)).collect();
+        self.render_pages_streaming(page_indices, scale, |seq, _page_idx, result| {
+            *slots[seq]
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result);
+        });
+        slots
+            .into_iter()
+            .map(|slot| {
+                slot.into_inner()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .expect("every page slot is filled: streaming delivers every requested page")
+            })
+            .collect()
+    }
+
+    fn render_pages_streaming<F>(&mut self, page_indices: &[usize], scale: Option<f32>, on_page: F)
+    where
+        F: Fn(usize, usize, PDFResult<(u32, u32, Vec<u8>)>) + Sync,
+    {
+        render_streaming_on_pool_with(
+            self,
+            page_indices,
+            render_thread_count(),
+            |_seq, page, font_cache| render_resolved_page(page, scale, font_cache),
+            on_page,
+        );
     }
 }
 
 /// One rendered page: `(width, height)` in pixels, then row-major RGBA.
 type PagePixels = (u32, u32, Vec<u8>);
+
+/// Streaming bounded-queue pipeline: resolve on the caller thread, render and
+/// invoke `on_page` on `workers` pool threads.
+///
+/// The channel bound equals `workers`, so at most `workers` resolved pages wait
+/// in the queue plus `workers` are actively rendering (`2 * workers` snapshots
+/// total) and at most `workers` RGBA buffers exist at any instant. The receiver
+/// `Arc` is moved into the workers and dropped on the producer before resolving
+/// begins, so if every worker exits abnormally (e.g. a panic inside `on_page`),
+/// `tx.send` sees a disconnected channel immediately rather than deadlocking.
+fn render_streaming_on_pool_with<R, C>(
+    doc: &mut PDFDocument,
+    page_indices: &[usize],
+    workers: usize,
+    render_one: R,
+    on_page: C,
+) where
+    R: Fn(usize, &ResolvedPage, &mut FontCache) -> PDFResult<PagePixels> + Sync,
+    C: Fn(usize, usize, PDFResult<PagePixels>) + Sync,
+{
+    if page_indices.is_empty() {
+        return;
+    }
+    let workers = workers.max(1).min(page_indices.len());
+    type Job = (usize, usize, PDFResult<Arc<ResolvedPage>>);
+    let (tx, rx) = mpsc::sync_channel::<Job>(workers);
+    let rx = Arc::new(Mutex::new(rx));
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let (rx, render_one, on_page) = (Arc::clone(&rx), &render_one, &on_page);
+            s.spawn(move || {
+                // One cache per worker, kept across its pages: per-object PDF
+                // font state (/Widths, /CIDToGIDMap, …) is re-read only when a
+                // font lands on a worker that has not seen it yet, while the
+                // parsed programs and glyph outlines are shared process-wide
+                // (`skia_device::font_program`).
+                let mut font_cache = FontCache::new();
+                loop {
+                    let job = {
+                        let guard = rx.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.recv()
+                    };
+                    let Ok((seq, page_index, resolved)) = job else {
+                        break;
+                    };
+                    let result = match resolved {
+                        Err(e) => Err(e),
+                        Ok(page) => render_catching_panic(seq, &page, &mut font_cache, render_one),
+                    };
+                    on_page(seq, page_index, result);
+                }
+            });
+        }
+        // Drop the producer's handle to `rx` so channel closure reflects live
+        // workers accurately (prevents `tx.send` deadlock if callbacks panic).
+        drop(rx);
+
+        for (seq, &page_index) in page_indices.iter().enumerate() {
+            let resolved = doc.resolve_page(page_index);
+            if tx.send((seq, page_index, resolved)).is_err() {
+                break;
+            }
+        }
+        // Signal EOF so workers drain queued pages and exit before scope joins.
+        drop(tx);
+    });
+}
 
 /// Interpret + rasterize resolved snapshots on a bounded worker pool — the
 /// parallel half of [`RenderToImage::render_pages_to_images`], over immutable
@@ -173,27 +287,7 @@ where
                     };
                     let result = match &resolved[i] {
                         Err(e) => Err(e.clone()),
-                        Ok(page) => {
-                            let render =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    render_one(i, page, &mut font_cache)
-                                }));
-                            match render {
-                                Ok(result) => result,
-                                Err(payload) => {
-                                    // A panic can leave a font entry
-                                    // half-configured (loaded, `/Widths` not
-                                    // yet applied); drop this worker's
-                                    // per-object state so later pages rebuild
-                                    // it rather than draw with it.
-                                    font_cache.clear();
-                                    Err(PDFError::Generic(format!(
-                                        "render thread panicked on page {i}: {}",
-                                        panic_message(payload.as_ref())
-                                    )))
-                                }
-                            }
-                        }
+                        Ok(page) => render_catching_panic(i, page, &mut font_cache, render_one),
                     };
                     *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result);
                 }
@@ -208,6 +302,35 @@ where
                 .expect("every page slot is filled: a claimed index is always stored by its worker")
         })
         .collect()
+}
+
+/// Run `render_one` for page `seq`, converting any unwind panic into `Err` and
+/// clearing `font_cache` so a half-configured font cannot poison later pages.
+fn render_catching_panic<F>(
+    seq: usize,
+    page: &ResolvedPage,
+    font_cache: &mut FontCache,
+    render_one: &F,
+) -> PDFResult<PagePixels>
+where
+    F: Fn(usize, &ResolvedPage, &mut FontCache) -> PDFResult<PagePixels>,
+{
+    let render = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        render_one(seq, page, font_cache)
+    }));
+    match render {
+        Ok(result) => result,
+        Err(payload) => {
+            // A panic can leave a font entry half-configured (loaded,
+            // `/Widths` not yet applied); drop this worker's per-object state
+            // so later pages rebuild it rather than draw with it.
+            font_cache.clear();
+            Err(PDFError::Generic(format!(
+                "render thread panicked on page {seq}: {}",
+                panic_message(payload.as_ref())
+            )))
+        }
+    }
 }
 
 /// Text of a caught panic payload (the `&str` / `String` forms the panic
@@ -406,8 +529,10 @@ fn render_resolved_page(
     // Reference: pdf.js/src/display/display_utils.js - PageViewport
     interpret_with_scale(resolved, &mut device, scale)?;
 
-    // Extract pixel data
-    let pixels = pixmap.data().to_vec();
+    // Move the pixmap's backing buffer out directly (avoids a full-page copy
+    // and transient 2x peak allocation per page).
+    drop(device);
+    let pixels = pixmap.take();
 
     Ok((width, height, pixels))
 }
@@ -494,5 +619,169 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn streaming_matches_serial_for_every_worker_count() {
+        let Some(mut doc) = open_basicapi() else {
+            eprintln!("skipping: basicapi.pdf fixture not present");
+            return;
+        };
+        let n = doc.page_count().expect("page count") as usize;
+        let scale = Some(1.5);
+        let pages: Vec<usize> = (0..n).collect();
+        let serial: Vec<_> = pages
+            .iter()
+            .map(|&i| doc.render_page_to_image(i, scale))
+            .collect();
+
+        type StreamSlot = Mutex<Option<(usize, PDFResult<PagePixels>)>>;
+        for workers in [1, 2, 3, 16] {
+            let slots: Vec<StreamSlot> = (0..n).map(|_| Mutex::new(None)).collect();
+            render_streaming_on_pool_with(
+                &mut doc,
+                &pages,
+                workers,
+                |_seq, page, font_cache| render_resolved_page(page, scale, font_cache),
+                |seq, page_index, result| {
+                    let prev = slots[seq].lock().unwrap().replace((page_index, result));
+                    assert!(prev.is_none(), "page slot {seq} delivered more than once");
+                },
+            );
+            for (i, slot) in slots.into_iter().enumerate() {
+                let (page_index, result) = slot
+                    .into_inner()
+                    .unwrap()
+                    .expect("every requested page must be delivered");
+                assert_eq!(page_index, i, "page_index matches page_indices[seq]");
+                assert_eq!(
+                    pixels(&result),
+                    pixels(&serial[i]),
+                    "streaming page {i} with {workers} workers"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_bounds_live_buffers_to_worker_count() {
+        let Some(mut doc) = open_basicapi() else {
+            eprintln!("skipping: basicapi.pdf fixture not present");
+            return;
+        };
+        let n = doc.page_count().expect("page count") as usize;
+        // Repeat pages to build a batch much larger than the worker count.
+        let pages: Vec<usize> = (0..24).map(|i| i % n).collect();
+        let workers = 2;
+        let live_buffers = AtomicUsize::new(0);
+        let peak_buffers = AtomicUsize::new(0);
+        let delivered = AtomicUsize::new(0);
+
+        render_streaming_on_pool_with(
+            &mut doc,
+            &pages,
+            workers,
+            |_seq, page, font_cache| {
+                let out = render_resolved_page(page, Some(1.0), font_cache);
+                let live = live_buffers.fetch_add(1, Ordering::SeqCst) + 1;
+                peak_buffers.fetch_max(live, Ordering::SeqCst);
+                out
+            },
+            |_seq, _page_index, result| {
+                assert!(result.is_ok(), "streamed page should render");
+                // Buffer is dropped when `result` leaves this callback.
+                drop(result);
+                live_buffers.fetch_sub(1, Ordering::SeqCst);
+                delivered.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+
+        assert_eq!(delivered.load(Ordering::SeqCst), pages.len());
+        assert_eq!(live_buffers.load(Ordering::SeqCst), 0);
+        assert!(
+            peak_buffers.load(Ordering::SeqCst) <= workers,
+            "at most {workers} RGBA buffers may exist simultaneously, peaked at {}",
+            peak_buffers.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn streaming_reports_panicking_page_and_keeps_rendering() {
+        let Some(mut doc) = open_basicapi() else {
+            eprintln!("skipping: basicapi.pdf fixture not present");
+            return;
+        };
+        let n = doc.page_count().expect("page count") as usize;
+        let pages: Vec<usize> = (0..n).collect();
+        let scale = Some(1.0);
+        let bad = n / 2;
+        let slots: Vec<Mutex<Option<PDFResult<PagePixels>>>> =
+            (0..n).map(|_| Mutex::new(None)).collect();
+
+        render_streaming_on_pool_with(
+            &mut doc,
+            &pages,
+            1,
+            |seq, page, font_cache| {
+                if seq == bad {
+                    panic!("test-injected streaming panic on page {seq}");
+                }
+                render_resolved_page(page, scale, font_cache)
+            },
+            |seq, _page_index, result| {
+                *slots[seq].lock().unwrap() = Some(result);
+            },
+        );
+
+        let results: Vec<_> = slots
+            .into_iter()
+            .map(|s| s.into_inner().unwrap().expect("every page delivered"))
+            .collect();
+        match results[bad].as_ref() {
+            Err(PDFError::Generic(message)) => assert!(
+                message.contains("render thread panicked on page")
+                    && message.contains("test-injected streaming panic"),
+                "streaming panic text reported, got: {message}"
+            ),
+            other => panic!("page {bad} should report Err, got {other:?}"),
+        }
+        for (i, result) in results.iter().enumerate() {
+            if i != bad {
+                assert_eq!(
+                    pixels(result),
+                    pixels(&doc.render_page_to_image(i, scale)),
+                    "streaming page {i} alongside a panicking page"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_callback_panic_does_not_deadlock() {
+        let Some(mut doc) = open_basicapi() else {
+            eprintln!("skipping: basicapi.pdf fixture not present");
+            return;
+        };
+        let n = doc.page_count().expect("page count") as usize;
+        // Many more pages than the queue bound (1) so the producer MUST block
+        // if the worker dies without disconnecting the channel.
+        let pages: Vec<usize> = (0..8).map(|i| i % n).collect();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            render_streaming_on_pool_with(
+                &mut doc,
+                &pages,
+                1,
+                |_seq, page, font_cache| render_resolved_page(page, Some(0.5), font_cache),
+                |seq, _page_index, _result| {
+                    if seq == 0 {
+                        panic!("callback panic must unwind without deadlocking producer");
+                    }
+                },
+            );
+        }));
+        assert!(
+            outcome.is_err(),
+            "a panic inside the caller's on_page callback must propagate out of the scope"
+        );
     }
 }
