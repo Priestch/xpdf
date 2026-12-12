@@ -676,6 +676,13 @@ pub struct StoredFont {
     /// Whether the embedded font actually has a FreeType charmap to query.
     #[cfg(feature = "native-freetype")]
     native_charmap_available: bool,
+    /// Worker-local L1 mirrors of `FontProgram`'s shared outline caches.
+    /// Steady-state glyph draws hit here with zero locks or atomic traffic;
+    /// misses fall through to `FontProgram`'s shared `RwLock` L2 caches so
+    /// each glyph is still outlined at most once across threads.
+    local_type1_glyphs: HashMap<u8, Option<tiny_skia::Path>>,
+    local_cid_glyphs: HashMap<u16, Option<tiny_skia::Path>>,
+    local_gid_glyphs: HashMap<u16, Option<tiny_skia::Path>>,
 }
 
 impl StoredFont {
@@ -696,6 +703,9 @@ impl StoredFont {
             #[cfg(feature = "native-freetype")]
             native_charmap_available: false,
             substituted: false,
+            local_type1_glyphs: HashMap::new(),
+            local_cid_glyphs: HashMap::new(),
+            local_gid_glyphs: HashMap::new(),
         }
     }
 
@@ -758,7 +768,10 @@ impl StoredFont {
 
     /// Enable or disable raw CID/GID rendering for composite fonts.
     pub fn set_raw_cid_codes(&mut self, enabled: bool) {
-        self.raw_cid_codes = enabled;
+        if self.raw_cid_codes != enabled {
+            self.raw_cid_codes = enabled;
+            self.local_cid_glyphs.clear();
+        }
     }
 
     pub fn set_cid_vertical_metrics(
@@ -780,6 +793,7 @@ impl StoredFont {
 
     pub fn set_cid_to_gid_map(&mut self, map: &[u16]) {
         self.cid_to_gid_map = Some(map.to_vec());
+        self.local_cid_glyphs.clear();
     }
 
     #[cfg(feature = "native-freetype")]
@@ -790,6 +804,7 @@ impl StoredFont {
         self.native_charmap_target = native_charmap_target(encoding);
         self.native_charmap_available =
             native_freetype_has_charmap(self.program.data(), self.native_charmap_target);
+        self.local_cid_glyphs.clear();
     }
 
     pub fn cid_vertical(&self) -> bool {
@@ -841,21 +856,28 @@ impl StoredFont {
     }
 
     /// Get a cached glyph outline for a Type1 font byte code.
-    /// Returns a cloned Path (cheap — tiny_skia::Path is internally Arc'd).
-    /// On first access, outlines the glyph via hayro-font and caches the result
-    /// in the shared program.
-    pub fn cached_glyph_path(&self, byte: u8) -> Option<tiny_skia::Path> {
-        self.program.cached_type1_glyph_path(byte)
+    ///
+    /// Steady-state calls hit the worker-local L1 map with zero locking;
+    /// misses populate L1 from the shared [`FontProgram`] L2 cache.
+    pub fn cached_glyph_path(&mut self, byte: u8) -> Option<tiny_skia::Path> {
+        if let Some(cached) = self.local_type1_glyphs.get(&byte) {
+            return cached.clone();
+        }
+        let path = self.program.cached_type1_glyph_path(byte);
+        self.local_type1_glyphs.insert(byte, path.clone());
+        path
     }
 
     /// Get a cached glyph outline for a CID-keyed composite font.
     ///
-    /// The per-object CID→GID mapping (raw-CID flag, `/CIDToGIDMap`) runs
-    /// first for TrueType; the outline itself is cached at gid level in the
-    /// shared program, so identical programs share outlines across threads
-    /// and pages. CFF outlines map CID via the charset and cache at CID level.
-    pub fn cached_cid_glyph_path(&self, cid: u16) -> Option<tiny_skia::Path> {
-        match self.program.font_type() {
+    /// Steady-state calls hit the worker-local L1 map with zero locking (and
+    /// skip repeat `/CIDToGIDMap` lookups); misses run the per-object CID→GID
+    /// mapping and fetch the outline from the shared [`FontProgram`] L2 cache.
+    pub fn cached_cid_glyph_path(&mut self, cid: u16) -> Option<tiny_skia::Path> {
+        if let Some(cached) = self.local_cid_glyphs.get(&cid) {
+            return cached.clone();
+        }
+        let path = match self.program.font_type() {
             FontType::Type1 { .. } => self.program.cached_cff_cid_glyph_path(cid),
             FontType::TrueType { face, .. } => {
                 // Prefer explicit /CIDToGIDMap, then native charmap fallback for
@@ -865,27 +887,39 @@ impl StoredFont {
                 // TT CIDFonts such as Gargi under Identity-H.
                 // Reference: PDF 32000-1:2008 §9.7.4.2 (CIDToGIDMap default Identity).
                 let gid = if self.raw_cid_codes {
-                    self.cid_to_gid(cid)?
+                    self.cid_to_gid(cid)
                 } else {
-                    self.cid_to_gid_map
-                        .as_ref()
-                        .and_then(|map| map.get(cid as usize).copied())
-                        .or_else(|| self.native_cid_to_gid(cid))
-                        .or_else(|| {
-                            char::from_u32(cid as u32)
-                                .and_then(|ch| face.glyph_index(ch))
-                                .map(|gid| gid.0)
-                        })
-                        .unwrap_or(cid)
+                    Some(
+                        self.cid_to_gid_map
+                            .as_ref()
+                            .and_then(|map| map.get(cid as usize).copied())
+                            .or_else(|| self.native_cid_to_gid(cid))
+                            .or_else(|| {
+                                char::from_u32(cid as u32)
+                                    .and_then(|ch| face.glyph_index(ch))
+                                    .map(|gid| gid.0)
+                            })
+                            .unwrap_or(cid),
+                    )
                 };
-                self.program.cached_gid_glyph_path(gid)
+                gid.and_then(|gid| self.program.cached_gid_glyph_path(gid))
             }
-        }
+        };
+        self.local_cid_glyphs.insert(cid, path.clone());
+        path
     }
 
     /// Get a cached glyph outline by explicit glyph id.
-    pub fn cached_gid_glyph_path(&self, glyph_id: u16) -> Option<tiny_skia::Path> {
-        self.program.cached_gid_glyph_path(glyph_id)
+    ///
+    /// Steady-state calls hit the worker-local L1 map with zero locking;
+    /// misses populate L1 from the shared [`FontProgram`] L2 cache.
+    pub fn cached_gid_glyph_path(&mut self, glyph_id: u16) -> Option<tiny_skia::Path> {
+        if let Some(cached) = self.local_gid_glyphs.get(&glyph_id) {
+            return cached.clone();
+        }
+        let path = self.program.cached_gid_glyph_path(glyph_id);
+        self.local_gid_glyphs.insert(glyph_id, path.clone());
+        path
     }
 
     /// Set PDF character widths (from /FirstChar + /Widths or CID `/W` + `/DW`).

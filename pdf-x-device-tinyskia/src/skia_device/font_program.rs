@@ -19,28 +19,29 @@
 //! `/Encoding` share one program.
 
 use super::*;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{OnceLock, RwLock};
 
 /// A parsed font program plus its glyph-outline caches.
 ///
 /// Immutable after construction (the lifetime-extended faces borrow `_data`,
 /// which the struct keeps alive), so it can be shared as `Arc<FontProgram>`
-/// across render threads. The outline caches are `Mutex`-guarded maps of
-/// `tiny_skia::Path` — internally Arc'd, so cloning out is cheap. The lock is
-/// never held while outlining (see [`cached_path`]).
+/// across render threads. The outline caches are `RwLock`-guarded maps of
+/// `tiny_skia::Path` (L2 shared layer under each worker's lock-free L1 map on
+/// `StoredFont`). Concurrent reads never block each other, and no lock is ever
+/// held while outlining (see [`cached_path`]).
 pub(super) struct FontProgram {
     /// The font data (kept alive to satisfy the faces' `'static` requirement).
     _data: Arc<Vec<u8>>,
     font_type: FontType,
     /// Type1 charstring → bezier Path cache, keyed by byte code. Outlining is
     /// expensive and PDFs re-draw the same bytes constantly.
-    type1_glyph_cache: Mutex<HashMap<u8, Option<tiny_skia::Path>>>,
+    type1_glyph_cache: RwLock<HashMap<u8, Option<tiny_skia::Path>>>,
     /// CID-keyed CFF glyph cache, keyed by CID (the CFF charset maps CIDs,
     /// so this is program-pure).
-    cff_cid_glyph_cache: Mutex<HashMap<u16, Option<tiny_skia::Path>>>,
+    cff_cid_glyph_cache: RwLock<HashMap<u16, Option<tiny_skia::Path>>>,
     /// Glyph cache keyed by explicit glyph id — program-pure for both
     /// TrueType (skrifa/ttf_parser outline by gid) and Type1.
-    gid_glyph_cache: Mutex<HashMap<u16, Option<tiny_skia::Path>>>,
+    gid_glyph_cache: RwLock<HashMap<u16, Option<tiny_skia::Path>>>,
 }
 
 /// Enum to hold different font types
@@ -54,11 +55,35 @@ pub(super) enum FontType {
     Type1 { font: Type1Font },
 }
 
-type ProgramEntry = (Arc<Vec<u8>>, Option<HashMap<u8, String>>, Arc<FontProgram>);
+/// Single-flight cache entry for one `(bytes, encoding)` program.
+///
+/// The global map holds `Arc<ProgramSlot>` under a `RwLock`, so cache hits and
+/// concurrent builds of *different* fonts never block on each other, while
+/// concurrent requests for the *same* font deduplicate onto one
+/// `OnceLock::get_or_init` parse.
+struct ProgramSlot {
+    data: Arc<Vec<u8>>,
+    encoding: Option<HashMap<u8, String>>,
+    program: OnceLock<Result<Arc<FontProgram>, String>>,
+}
 
-fn program_cache() -> &'static Mutex<HashMap<u64, ProgramEntry>> {
-    static CACHE: OnceLock<Mutex<HashMap<u64, ProgramEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+impl ProgramSlot {
+    fn is_in_use(slot: &Arc<Self>) -> bool {
+        // Strong count > 1 means a caller is actively building or waiting on
+        // this slot; program strong count > 1 means a live FontCache still
+        // holds the parsed program.
+        Arc::strong_count(slot) > 1
+            || slot
+                .program
+                .get()
+                .and_then(|res| res.as_ref().ok())
+                .is_some_and(|program| Arc::strong_count(program) > 1)
+    }
+}
+
+fn program_cache() -> &'static RwLock<HashMap<u64, Arc<ProgramSlot>>> {
+    static CACHE: OnceLock<RwLock<HashMap<u64, Arc<ProgramSlot>>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 /// FNV-1a with a seed, so bytes and encoding hash into independent key parts.
@@ -87,25 +112,28 @@ fn key_for(data: &[u8], encoding: Option<&HashMap<u8, String>>) -> u64 {
 impl FontProgram {
     /// Parse a font program, applying a custom `/Encoding` dictionary to
     /// Type1 fonts. Mirrors the former `StoredFont::new` parse path exactly.
-    fn build(data: Vec<u8>, custom_encoding: Option<&HashMap<u8, String>>) -> Result<Self, String> {
+    fn build(
+        data: Arc<Vec<u8>>,
+        custom_encoding: Option<&HashMap<u8, String>>,
+    ) -> Result<Self, String> {
         // Detect font format
         if Type1Font::is_type1(&data) {
-            // Try Type1 font - clone data since Type1Font takes ownership
-            let font_data = data.clone();
+            // Try Type1 font - clone bytes since Type1Font takes ownership
+            let font_data = data.as_ref().clone();
             let mut font = Type1Font::new(font_data)?;
             if let Some(encoding) = custom_encoding {
                 font.set_custom_encoding(encoding.clone());
             }
             Ok(FontProgram {
-                _data: Arc::new(data),
+                _data: data,
                 font_type: FontType::Type1 { font },
-                type1_glyph_cache: Mutex::new(HashMap::new()),
-                cff_cid_glyph_cache: Mutex::new(HashMap::new()),
-                gid_glyph_cache: Mutex::new(HashMap::new()),
+                type1_glyph_cache: RwLock::new(HashMap::new()),
+                cff_cid_glyph_cache: RwLock::new(HashMap::new()),
+                gid_glyph_cache: RwLock::new(HashMap::new()),
             })
         } else {
-            // Try TrueType font
-            let arc_data = Arc::new(data);
+            // Try TrueType font — reuse the caller's Arc directly (no byte copy).
+            let arc_data = data;
 
             // Get a slice of the actual data (NOT the Vec struct!)
             let slice: &[u8] = &arc_data;
@@ -125,9 +153,9 @@ impl FontProgram {
             Ok(FontProgram {
                 _data: arc_data,
                 font_type: FontType::TrueType { face, buzz_face },
-                type1_glyph_cache: Mutex::new(HashMap::new()),
-                cff_cid_glyph_cache: Mutex::new(HashMap::new()),
-                gid_glyph_cache: Mutex::new(HashMap::new()),
+                type1_glyph_cache: RwLock::new(HashMap::new()),
+                cff_cid_glyph_cache: RwLock::new(HashMap::new()),
+                gid_glyph_cache: RwLock::new(HashMap::new()),
             })
         }
     }
@@ -215,18 +243,20 @@ impl FontProgram {
 
 /// Cached outline for `key`, running `outline` with no lock held.
 ///
-/// Two workers touching the same glyph at once may both outline it; whichever
-/// reaches the map first wins and both return that entry, so thread timing
-/// never shows up in the output (outlining is deterministic). It also means a
-/// panic inside outlining poisons nothing.
+/// Hits take only a shared `RwLock::read` so concurrent workers filling their
+/// own L1 `StoredFont` mirrors never block each other. Two workers touching an
+/// unseen glyph at once may both outline it; whichever reaches the write lock
+/// first wins and both return that entry, so thread timing never shows up in
+/// the output (outlining is deterministic). It also means a panic inside
+/// outlining poisons nothing.
 fn cached_path<K: Copy + Eq + std::hash::Hash>(
-    cache: &Mutex<HashMap<K, Option<tiny_skia::Path>>>,
+    cache: &RwLock<HashMap<K, Option<tiny_skia::Path>>>,
     key: K,
     outline: impl FnOnce() -> Option<tiny_skia::Path>,
 ) -> Option<tiny_skia::Path> {
     // Present — even as a cached `None` — means that is the answer.
     let cached = cache
-        .lock()
+        .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&key)
         .cloned();
@@ -235,7 +265,7 @@ fn cached_path<K: Copy + Eq + std::hash::Hash>(
     }
     let path = outline();
     let mut cache = cache
-        .lock()
+        .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     match cache.entry(key) {
         std::collections::hash_map::Entry::Occupied(first) => first.get().clone(),
@@ -248,11 +278,15 @@ fn cached_path<K: Copy + Eq + std::hash::Hash>(
 
 /// Fetch (or build once) the shared program for `(data, custom_encoding)`.
 ///
-/// The cache lock is held across the build on purpose: the first thread to
-/// ask parses while the others wait, after which everyone shares one program
-/// — the same total parse work the serial path does, instead of N parallel
-/// re-parses. The hit path re-compares bytes and encoding, so a hash
-/// collision can only cost a rebuild, never a wrong glyph.
+/// The global cache `RwLock` is only held for the HashMap lookup / slot
+/// insertion — never while parsing a font program:
+/// - hits take a shared read lock (non-blocking across workers);
+/// - misses for *different* fonts parse in parallel;
+/// - misses for the *same* font deduplicate onto one `OnceLock::get_or_init`
+///   single-flight build.
+///
+/// The hit path re-compares bytes and encoding, so a hash collision can only
+/// cost a rebuild, never a wrong glyph.
 pub(super) fn shared_font_program(
     data: Vec<u8>,
     custom_encoding: Option<&HashMap<u8, String>>,
@@ -261,27 +295,66 @@ pub(super) fn shared_font_program(
     // keeps the stored entry and the key consistent.
     let encoding = custom_encoding.filter(|_| Type1Font::is_type1(&data));
     let key = key_for(&data, encoding);
-    let mut cache = program_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((cached_data, cached_encoding, program)) = cache.get(&key)
-        && cached_data.as_slice() == data.as_slice()
-        && cached_encoding.as_ref() == encoding
-    {
-        return Ok(program.clone());
+
+    // Fast path: shared read lock.
+    let existing = {
+        let cache = program_cache()
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .get(&key)
+            .filter(|slot| {
+                slot.data.as_slice() == data.as_slice() && slot.encoding.as_ref() == encoding
+            })
+            .cloned()
+    };
+
+    let slot = match existing {
+        Some(slot) => slot,
+        None => {
+            let mut cache = program_cache()
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(slot) = cache.get(&key).filter(|slot| {
+                slot.data.as_slice() == data.as_slice() && slot.encoding.as_ref() == encoding
+            }) {
+                Arc::clone(slot)
+            } else {
+                // Past the cap, forget programs that no live FontCache or
+                // in-flight builder references any more.
+                if cache.len() >= 48 {
+                    cache.retain(|_, slot| ProgramSlot::is_in_use(slot));
+                }
+                let slot = Arc::new(ProgramSlot {
+                    data: Arc::new(data),
+                    encoding: encoding.cloned(),
+                    program: OnceLock::new(),
+                });
+                cache.insert(key, Arc::clone(&slot));
+                slot
+            }
+        }
+    };
+
+    // Single-flight parse outside the global cache lock.
+    let result = slot
+        .program
+        .get_or_init(|| {
+            FontProgram::build(Arc::clone(&slot.data), slot.encoding.as_ref()).map(Arc::new)
+        })
+        .clone();
+
+    if result.is_err() {
+        // Do not leave a failed parse occupying the 48-entry cache cap.
+        let mut cache = program_cache()
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &slot)) {
+            cache.remove(&key);
+        }
     }
 
-    let program = Arc::new(FontProgram::build(data.clone(), encoding)?);
-
-    // Past the cap, forget the programs no live FontCache references any
-    // more (strong count 1 = this entry alone). Referenced ones stay:
-    // dropping their entry would free nothing — the Arcs pin them — and
-    // would only cost a re-parse.
-    if cache.len() >= 48 {
-        cache.retain(|_, (_, _, program)| Arc::strong_count(program) > 1);
-    }
-    cache.insert(key, (Arc::new(data), encoding.cloned(), program.clone()));
-    Ok(program)
+    result
 }
 
 #[cfg(test)]
@@ -363,7 +436,7 @@ mod tests {
             let path = program.cached_gid_glyph_path(gid).expect("inked glyph");
             (path.points().to_vec(), path.verbs().to_vec())
         };
-        let reference = Arc::new(FontProgram::build(data.clone(), None).expect("parse"));
+        let reference = Arc::new(FontProgram::build(Arc::new(data.clone()), None).expect("parse"));
         let gids: Vec<u16> = (1..200)
             .filter(|&gid| reference.cached_gid_glyph_path(gid).is_some())
             .collect();
@@ -371,7 +444,7 @@ mod tests {
 
         // A fresh program makes every lookup a miss, so the workers race on
         // first touch.
-        let raced = Arc::new(FontProgram::build(data, None).expect("parse"));
+        let raced = Arc::new(FontProgram::build(Arc::new(data), None).expect("parse"));
         std::thread::scope(|s| {
             for _ in 0..8 {
                 let (raced, gids) = (&raced, &gids);
@@ -397,7 +470,8 @@ mod tests {
             eprintln!("skipping: LiberationSans fixture not present");
             return;
         };
-        let program = Arc::new(FontProgram::build(data, None).expect("parse LiberationSans"));
+        let program =
+            Arc::new(FontProgram::build(Arc::new(data), None).expect("parse LiberationSans"));
         // Find a glyph with a real outline (gid 1 in LiberationSans is empty,
         // and PathBuilder::finish yields None for contour-less glyphs).
         let inked = (1..32u16)
@@ -406,7 +480,7 @@ mod tests {
         let expect_here = program.cached_gid_glyph_path(inked);
         let moved = std::thread::spawn(move || {
             // Touch the same glyph from another thread: exercises the
-            // Mutex-guarded outline cache cross-thread.
+            // RwLock-guarded outline cache cross-thread.
             program.cached_gid_glyph_path(inked)
         })
         .join()
@@ -418,5 +492,45 @@ mod tests {
             ),
             _ => panic!("inked glyph stopped outlining after thread hop"),
         }
+    }
+
+    #[test]
+    fn concurrent_shared_font_program_single_flight() {
+        let data = include_bytes!("../../../pdf-x-core/assets/fonts/FoxitSerifBold.pfb").to_vec();
+        // Distinct custom encoding so this test starts cold in the global cache.
+        let mut encoding = HashMap::new();
+        encoding.insert(66u8, "singleflight_unique_probe".to_string());
+        let barrier = std::sync::Barrier::new(8);
+        let programs: Vec<Arc<FontProgram>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let (data, encoding, barrier) = (&data, &encoding, &barrier);
+                    s.spawn(move || {
+                        barrier.wait();
+                        shared_font_program(data.clone(), Some(encoding))
+                            .expect("parse shared Type1 font")
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for other in &programs[1..] {
+            assert!(
+                Arc::ptr_eq(&programs[0], other),
+                "concurrent callers for the same font must share one single-flight program"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_font_build_evicts_slot_and_does_not_poison_cache() {
+        let err = shared_font_program(b"not a valid font program".to_vec(), None);
+        assert!(err.is_err(), "corrupt font bytes must return Err");
+        // Cache remains healthy for valid fonts afterwards.
+        let data = include_bytes!("../../../pdf-x-core/assets/fonts/FoxitSerifBold.pfb").to_vec();
+        assert!(
+            shared_font_program(data, None).is_ok(),
+            "valid font must load cleanly after a failed parse"
+        );
     }
 }
