@@ -959,10 +959,6 @@ impl<'a, D: Device> RenderingContext<'a, D> {
         base_font: &str,
         encoding: Option<&PDFObject>,
     ) -> PDFResult<()> {
-        eprintln!(
-            "[stretch] load_standard_font cache_key={} base_font={}",
-            cache_key, base_font
-        );
         #[cfg(feature = "debug-logging")]
         #[cfg(feature = "debug-logging")]
         eprintln!(

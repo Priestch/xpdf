@@ -258,13 +258,11 @@ impl<'a> SkiaDevice<'a> {
             }
         }
 
-        // Track colors
-        let color_str = format!("{:?}", paint);
-        *self.colors_seen.entry(color_str.clone()).or_insert(0) += 1;
-
         // Debug logging (first 20 draws only, always log non-white)
         #[cfg(feature = "debug-logging")]
         {
+            let color_str = format!("{:?}", paint);
+            *self.colors_seen.entry(color_str.clone()).or_insert(0) += 1;
             let is_white = matches!(
                 paint,
                 Paint::Solid(pdf_x_core::rendering::Color::RGB(1.0, 1.0, 1.0))
@@ -285,9 +283,9 @@ impl<'a> SkiaDevice<'a> {
                     eprintln!("  {}: {} draws", color, count);
                 }
             }
-        }
 
-        self.draw_count += 1;
+            self.draw_count += 1;
+        }
 
         let blend_mode = self.current_state().blend_mode;
         let sk_paint = to_skia_paint(paint, blend_mode, self.current_state().opacity);

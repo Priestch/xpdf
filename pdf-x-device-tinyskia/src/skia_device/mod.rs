@@ -1976,7 +1976,9 @@ pub struct SkiaDevice<'a> {
     /// Font cache — borrowed from PDFDocument's font_cache so parsed fonts
     /// persist across renders. Keyed by resource name (e.g. "F1").
     font_cache: &'a mut HashMap<String, StoredFont>,
+    #[cfg(feature = "debug-logging")]
     draw_count: usize,
+    #[cfg(feature = "debug-logging")]
     colors_seen: std::collections::HashMap<String, usize>,
     /// Saved pixel data stack during offscreen rendering (for nested soft masks).
     offscreen_stack: Vec<Vec<u8>>,
@@ -2125,7 +2127,9 @@ impl<'a> SkiaDevice<'a> {
             path_has_ops: false,
             pending_text_clip: None,
             font_cache,
+            #[cfg(feature = "debug-logging")]
             draw_count: 0,
+            #[cfg(feature = "debug-logging")]
             colors_seen: std::collections::HashMap::new(),
             offscreen_stack: Vec::new(),
             type3_glyph_depth: 0,
@@ -2147,8 +2151,9 @@ impl<'a> SkiaDevice<'a> {
         self.standard_font_resolver = Some(resolver);
     }
 
+    /// Debug-only color histogram; no callers outside `debug-logging` builds.
+    #[cfg(feature = "debug-logging")]
     pub fn print_color_summary(&self) {
-        #[cfg(feature = "debug-logging")]
         eprintln!(
             "DEBUG: Color summary ({} unique colors):",
             self.colors_seen.len()
