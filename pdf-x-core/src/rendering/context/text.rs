@@ -610,27 +610,26 @@ impl<'a, D: Device> RenderingContext<'a, D> {
         }
 
         if let crate::core::parser::PDFObject::Name(name) = &args[0] {
-            self.current_state_mut().font_name = Some(name.clone());
-
-            // Skip font loading entirely if the device already has it (from a
-            // previous render or earlier in this render). This is the single most
-            // impactful render optimization: Type1/CFF parsing is ~2ms per font
-            // and a page may switch fonts dozens of times.
-            if self.device.has_font(name.as_str()) {
-                self.current_state_mut().font_size = Some(extract_number(args, 1)?);
-                return Ok(());
-            }
-
-            // Font not yet in device cache — load from resources.
+            // The state's font name becomes the device cache KEY (resource
+            // name + font object identity, see `font_cache_key`) — everything
+            // downstream (type3 programs, ToUnicode maps, device cache, draw
+            // calls) keys consistently by it. Falls back to the raw resource
+            // name when the resources carry no such font.
             let (resolver_opt, resources_opt) = (self.resolver.take(), self.resources.clone());
-            if let (Some(mut resolver), Some(resources)) = (resolver_opt, resources_opt) {
-                let result =
-                    self.load_font_from_resources(name.as_str(), &resources, &mut *resolver);
-                self.resolver = Some(resolver);
-                result?;
-            }
+            let loaded_key =
+                if let (Some(mut resolver), Some(resources)) = (resolver_opt, resources_opt) {
+                    let result =
+                        self.load_font_from_resources(name.as_str(), &resources, &mut *resolver);
+                    self.resolver = Some(resolver);
+                    Some(result?)
+                } else {
+                    None
+                };
+            self.current_state_mut().font_name =
+                Some(loaded_key.flatten().unwrap_or_else(|| name.clone()));
         }
-
+        // Both branches: the size operand applies regardless of the font
+        // operand's shape (old fall-through behavior, kept for malformed Tf).
         self.current_state_mut().font_size = Some(extract_number(args, 1)?);
         Ok(())
     }

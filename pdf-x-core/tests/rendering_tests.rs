@@ -829,3 +829,85 @@ fn text_widget_value_paints_without_appearance() {
         );
     }
 }
+
+// ============================================================================
+// Font cache identity (page-scoped resource names)
+// ============================================================================
+
+/// Two pages whose resources both name a font `/F1` but resolve to DIFFERENT
+/// font objects (page 1 Helvetica, page 2 Courier). Resource names are scoped
+/// to the page's resource dictionary (PDF 32000-1 §7.8.3; pdf.js derives font
+/// `loadedName` from the object, not the name), so page 2 must render with
+/// Courier even in a document-scoped render that touched page 1 first.
+/// Regression: the device font cache was keyed by the bare resource name, so
+/// page 1's font leaked into page 2 (benchmark: freeculture.pdf 345/352
+/// pages wrong vs fresh-document renders).
+/// Object map: 1=Catalog, 2=Pages, 3=Page(Helv), 4=Page(Courier),
+/// 5=Helv font, 6=Cour font.
+#[cfg(feature = "rendering")]
+fn same_name_two_fonts_pdf() -> Vec<u8> {
+    let page = |res: &str| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources \
+             << /Font << /F1 {res} >> >> /Contents 7 0 R >>"
+        )
+    };
+    assemble_pdf(
+        &[
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+            page("5 0 R"),
+            page("6 0 R"),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>".to_string(),
+            format!(
+                "<< /Length {} >>\nstream\nBT /F1 24 Tf 72 700 Td (MMMM) Tj ET\nendstream",
+                "BT /F1 24 Tf 72 700 Td (MMMM) Tj ET".len()
+            ),
+        ],
+        "/Root 1 0 R",
+    )
+}
+
+#[cfg(feature = "rendering")]
+#[test]
+fn font_cache_keyed_by_object_identity_not_resource_name() {
+    use pdf_x_core::core::PDFDocument;
+    use pdf_x_device_tinyskia::RenderToImage;
+
+    let pdf = same_name_two_fonts_pdf();
+
+    // Ground truth: each page rendered from a FRESH document (no cross-page
+    // state of any kind).
+    let fresh: Vec<_> = (0..2)
+        .map(|i| {
+            let mut doc = PDFDocument::open(pdf.clone()).expect("open");
+            doc.render_page_to_image(i, Some(1.0))
+                .expect("fresh render")
+        })
+        .collect();
+
+    // Document-scoped render: page 0 then page 1 through ONE document.
+    let mut doc = PDFDocument::open(pdf.clone()).expect("open");
+    for i in 0..2 {
+        let (w, h, pixels) = doc.render_page_to_image(i, Some(1.0)).expect("render");
+        let (fw, fh, fp) = &fresh[i];
+        assert_eq!(
+            (w, h),
+            (*fw, *fh),
+            "page {i} dimensions must match fresh render"
+        );
+        assert_eq!(
+            pixels, *fp,
+            "page {i} pixels must match a fresh-document render — \
+             a same-name/different-object font leaked across pages"
+        );
+    }
+
+    // And the two pages must actually differ (Courier is monospaced and
+    // wider than Helvetica for MMMM) — otherwise the test proves nothing.
+    assert_ne!(
+        fresh[0].2, fresh[1].2,
+        "Helvetica and Courier renders must differ"
+    );
+}

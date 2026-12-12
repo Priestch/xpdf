@@ -481,6 +481,32 @@ test `get_byte_sequential_matches_range_across_chunk_boundaries`
 (sequential reads across three boundaries, EOF error, stale-pin jump
 re-resolution) in `pdf-x-source-file`.)
 
+(Fixed 2026-12-12: **the device font cache was keyed by resource NAME —
+multi-page files rendered page 2+ with page 1's font**. Found by the
+serial-vs-parallel render benchmark prepared for the CLI `render`
+command (`pdf-x-core/examples/render_bench.rs`): freeculture.pdf
+345/352 pages and tracemonkey 4/14 differed between the serial path
+(persistent name-keyed font cache) and the parallel path (fresh cache
+per page). Not a race — two parallel runs are byte-identical, and
+fresh-document renders of each page match the parallel side, so the
+serial (viewer) path was the wrong one: `/F1` is scoped to the page's
+resource dictionary (PDF 32000-1 §7.8.3), and multi-page documents
+routinely carry per-page font subsets under reused names. pdf.js keys
+its font cache by font object identity (loadedName) for exactly this
+reason. Fix: `font_cache_key` = `name@obj.gen` threaded through every
+keyed structure (device cache, Type3 programs, ToUnicode/CMap maps,
+widths); regression test renders two pages whose `/F1` resolves to
+Helvetica and Courier and requires document-scoped == fresh-document
+output. 57 corpus goldens churned (all multi-page, poisoned pins);
+each adjudicated state-free via `examples/adjudicate_fonts.rs`
+(shared-document == fresh-document per page) before `REPLACE`
+regeneration, spot checks closer to mutool. 5447 pages render at
+~2 min/page (pre-existing pathology, page 1 is fix-invariant since
+the cache starts empty) — adjudicated over its golden's own `..=1`
+range via the adjudicator's page-range arg. Post-fix parallel
+speedup on 16 threads: freeculture 4.3x / tracemonkey 3.7x /
+issue4648 2.0x, serial == parallel == fresh byte-identical.)
+
 (2026-12-11 (fresh): **data-oracle audit rerun on the post-①/② tree,
 full 999-file scope** — `data_oracle_ledger_fresh.json`. Previous
 baselines covered only 279 files (ledger + `_rest` + `_serr`, from

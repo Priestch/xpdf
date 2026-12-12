@@ -220,6 +220,20 @@ pub(super) fn bundled_standard_font_data(base_font: &str) -> Option<Vec<u8>> {
 }
 
 impl<'a, D: Device> RenderingContext<'a, D> {
+    /// Device font-cache key: resource name + font object identity.
+    ///
+    /// pdf.js derives its font `loadedName` from the font object for the same
+    /// reason — resource names are scoped to the page's resource dictionary
+    /// (PDF 32000-1 §7.8.3), so `/F1` on page 1 and `/F1` on page 2 are
+    /// different fonts unless they resolve to the same indirect object.
+    /// Direct (non-ref) font dicts use the bare name: they are page-local by
+    /// construction.
+    fn font_cache_key(name: &str, font_obj: &PDFObject) -> String {
+        match font_obj {
+            PDFObject::Ref(r) => format!("{name}@{}.{}", r.num, r.generation),
+            _ => name.to_string(),
+        }
+    }
     /// Load a font from the page's resources dictionary.
     ///
     /// This looks up the font in the Resources/Font dictionary, extracts the font data,
@@ -273,21 +287,27 @@ impl<'a, D: Device> RenderingContext<'a, D> {
         }
     }
 
+    /// Load the font named `font_name` from `resources` into the device.
+    ///
+    /// Returns the **cache key** the font was loaded under (see
+    /// [`Self::font_cache_key`]), or `None` when the resources carry no such
+    /// font (caller falls back to the raw resource name — matches the
+    /// pre-keying behavior of rendering without the font).
     pub(super) fn load_font_from_resources(
         &mut self,
         font_name: &str,
         resources: &PDFObject,
         resolver: &mut dyn PageResolver,
-    ) -> PDFResult<()> {
+    ) -> PDFResult<Option<String>> {
         // Get the Font dictionary from resources
         let resources_dict = match resources {
             PDFObject::Dictionary(d) => d,
-            _ => return Ok(()), // No resources dictionary
+            _ => return Ok(None), // No resources dictionary
         };
 
         let font_dict_value = match resources_dict.get("Font") {
             Some(f) => f,
-            None => return Ok(()), // No Font dictionary
+            None => return Ok(None), // No Font dictionary
         };
 
         // Fetch the Font dictionary (might be a reference)
@@ -298,10 +318,10 @@ impl<'a, D: Device> RenderingContext<'a, D> {
                 _fetched_font_dict = resolver.resolve_ref(ref_obj.num, ref_obj.generation)?;
                 match &*_fetched_font_dict {
                     PDFObject::Dictionary(d) => d,
-                    _ => return Ok(()),
+                    _ => return Ok(None),
                 }
             }
-            _ => return Ok(()),
+            _ => return Ok(None),
         };
 
         // Get the specific font object
@@ -309,13 +329,27 @@ impl<'a, D: Device> RenderingContext<'a, D> {
             Some(f) => f,
             None => {
                 #[cfg(feature = "debug-logging")]
-                #[cfg(feature = "debug-logging")]
-                #[cfg(feature = "debug-logging")]
-                #[cfg(feature = "debug-logging")]
                 eprintln!("DEBUG: Font '{}' not found in Font dictionary", font_name);
-                return Ok(());
+                return Ok(None);
             }
         };
+
+        // Cache key = resource name + font OBJECT identity (pdf.js derives
+        // `loadedName` from the font object the same way). Resource names are
+        // page-resource-dict scoped (PDF 32000-1 §7.8.3): two pages' `/F1`
+        // are different fonts unless they resolve to the same indirect
+        // object. Keying the device cache by the bare name let page 1's font
+        // leak into page 2's rendering (freeculture.pdf: 345/352 pages wrong
+        // vs fresh-document renders). Direct (non-ref) font dicts fall back
+        // to the bare name — they are per-page by construction anyway.
+        let font_key = Self::font_cache_key(font_name, font_obj_ref);
+
+        // Already loaded under this identity (this render or a previous one)?
+        // Skip the whole parse — Type1/CFF parsing is ~2ms per font and a
+        // page may switch fonts dozens of times.
+        if self.device.has_font(&font_key) {
+            return Ok(Some(font_key));
+        }
 
         // Fetch the font object (might be a reference)
         let font_obj = resolver.resolve_if_ref(font_obj_ref)?;
@@ -325,13 +359,11 @@ impl<'a, D: Device> RenderingContext<'a, D> {
             Ok(f) => f,
             Err(e) => {
                 #[cfg(feature = "debug-logging")]
-                #[cfg(feature = "debug-logging")]
-                #[cfg(feature = "debug-logging")]
                 eprintln!(
                     "DEBUG: Failed to parse font dictionary for '{}': {:?}",
                     font_name, e
                 );
-                return Ok(()); // Don't fail rendering just because font parsing failed
+                return Ok(None); // Don't fail rendering just because font parsing failed
             }
         };
 
@@ -370,23 +402,23 @@ impl<'a, D: Device> RenderingContext<'a, D> {
 
         let requires_cmap_remap = font_needs_to_unicode_remap(&font_dict_info);
         self.font_requires_cmap_remap
-            .insert(font_name.to_string(), requires_cmap_remap);
+            .insert(font_key.clone(), requires_cmap_remap);
         if requires_cmap_remap {
             // Cache /ToUnicode mapping for composite/CID-like fonts where raw
             // shown bytes are not directly usable by the drawing backend.
-            self.load_to_unicode_cmap(font_name, &font_dict_info, resolver);
+            self.load_to_unicode_cmap(&font_key, &font_dict_info, resolver);
         } else {
-            self.font_to_unicode.remove(font_name);
+            self.font_to_unicode.remove(&font_key);
         }
 
         if matches!(font_dict_info.font_type, crate::core::font::FontType::Type3) {
             if let Some(type3) = build_type3_font(&font_obj, &font_dict_info, resolver) {
-                self.type3_fonts.insert(font_name.to_string(), type3);
-                return Ok(());
+                self.type3_fonts.insert(font_key.clone(), type3);
+                return Ok(Some(font_key));
             }
-            self.type3_fonts.remove(font_name);
+            self.type3_fonts.remove(&font_key);
         } else {
-            self.type3_fonts.remove(font_name);
+            self.type3_fonts.remove(&font_key);
         }
 
         // Try to get font data
@@ -397,7 +429,7 @@ impl<'a, D: Device> RenderingContext<'a, D> {
             #[cfg(feature = "debug-logging")]
             eprintln!(
                 "DEBUG: Loading font '{}' with {} bytes of data",
-                font_name,
+                &font_key,
                 data.len()
             );
             // Try to load the font data with encoding, but fall back to bundled standard fonts if it fails
@@ -414,14 +446,14 @@ impl<'a, D: Device> RenderingContext<'a, D> {
             let encoding_ref = encoding_obj.as_ref();
             match self
                 .device
-                .load_font_data(font_name, data, encoding_ref.map(|v| &**v))
+                .load_font_data(&font_key, data, encoding_ref.map(|v| &**v))
             {
                 Ok(_) => {
                     if let (Some(first_char), Some(widths)) =
                         (font_dict_info.first_char, font_dict_info.widths.as_ref())
                     {
                         let _ = self.device.set_font_widths(
-                            font_name,
+                            &font_key,
                             first_char,
                             widths,
                             font_dict_info.default_width,
@@ -429,14 +461,14 @@ impl<'a, D: Device> RenderingContext<'a, D> {
                     }
 
                     if font_uses_identity_cid_to_gid(&font_obj, &font_dict_info, resolver) {
-                        let _ = self.device.set_font_raw_cid_codes(font_name, true);
+                        let _ = self.device.set_font_raw_cid_codes(&font_key, true);
                     }
 
                     // Stream `/CIDToGIDMap`: CID → GID must come from the
                     // stream, never from the identity fallback (pdf.js
                     // `readCidToGidMap`; bug 1186827).
                     if let Some(map) = self.extract_cid_to_gid_map(&font_dict_info, resolver) {
-                        let _ = self.device.set_font_cid_to_gid_map(font_name, &map);
+                        let _ = self.device.set_font_cid_to_gid_map(&font_key, &map);
                     }
 
                     // Type0 with a CMap-stream /Encoding: the shown codes map
@@ -446,23 +478,23 @@ impl<'a, D: Device> RenderingContext<'a, D> {
                     // /CIDToGIDMap default).
                     if font_dict_info.font_type == crate::core::font::FontType::Type0 {
                         self.load_type0_encoding_cmap(
-                            font_name,
+                            &font_key,
                             &font_dict_info,
                             encoding_ref.map(|v| &**v),
                             resolver,
                         );
                     }
 
-                    if self.device.font_wants_raw_cid_codes(font_name) {
+                    if self.device.font_wants_raw_cid_codes(&font_key) {
                         self.font_requires_cmap_remap
-                            .insert(font_name.to_string(), false);
+                            .insert(font_key.clone(), false);
 
                         if font_dict_info.widths.is_none() {
                             if let Some((first_cid, widths, default_width)) =
                                 self.extract_descendant_cid_widths(&font_dict_info, resolver)
                             {
                                 let _ = self.device.set_font_widths(
-                                    font_name,
+                                    &font_key,
                                     first_cid,
                                     &widths,
                                     default_width,
@@ -471,7 +503,7 @@ impl<'a, D: Device> RenderingContext<'a, D> {
                                 self.extract_descendant_cid_dw(&font_dict_info, resolver)
                             {
                                 // Identity CIDFont with only `/DW` (no `/W`).
-                                let _ = self.device.set_font_widths(font_name, 0, &[], dw);
+                                let _ = self.device.set_font_widths(&font_key, 0, &[], dw);
                             }
                         }
 
@@ -483,7 +515,7 @@ impl<'a, D: Device> RenderingContext<'a, D> {
                                 .unwrap_or(((880.0, -1000.0), Vec::new()));
                             let _ = self
                                 .device
-                                .set_font_cid_vertical_metrics(font_name, true, dw2, &widths2);
+                                .set_font_cid_vertical_metrics(&font_key, true, dw2, &widths2);
                         }
                     }
 
@@ -493,7 +525,7 @@ impl<'a, D: Device> RenderingContext<'a, D> {
                         "DEBUG: Successfully loaded font '{}' into device",
                         font_name
                     );
-                    return Ok(());
+                    return Ok(Some(font_key));
                 }
                 Err(_e) => {
                     // Fall through to try bundled standard fonts.
@@ -509,7 +541,8 @@ impl<'a, D: Device> RenderingContext<'a, D> {
         }
 
         // Try to load as a bundled standard font.
-        // Pass font_name as the cache key (e.g., "F0") and base_font for Base14 mapping.
+        // Standard-font fallback: `font_key` is the device cache key,
+        // `base_font` selects the Base14 substitute.
         // Encoding is often an indirect ref (e.g. Distiller `/Encoding 40 0 R` with
         // Differences); resolve before load so WinAnsi+Differences apply to substitutes.
         let encoding_resolved = if let Some(enc) = &font_dict_info.encoding {
@@ -521,7 +554,7 @@ impl<'a, D: Device> RenderingContext<'a, D> {
             None
         };
         self.load_standard_font(
-            font_name,
+            &font_key,
             &font_dict_info.base_font,
             encoding_resolved.as_ref().map(|a| a.as_ref()),
         )?;
@@ -529,30 +562,30 @@ impl<'a, D: Device> RenderingContext<'a, D> {
         // Type0 Identity-H may still need raw-CID mode when we only reached
         // the standard-font fallback (embedded CFF load failed earlier).
         if font_uses_identity_cid_to_gid(&font_obj, &font_dict_info, resolver) {
-            let _ = self.device.set_font_raw_cid_codes(font_name, true);
+            let _ = self.device.set_font_raw_cid_codes(&font_key, true);
             if let Some((first_cid, widths, default_width)) =
                 self.extract_descendant_cid_widths(&font_dict_info, resolver)
             {
                 let _ = self
                     .device
-                    .set_font_widths(font_name, first_cid, &widths, default_width);
+                    .set_font_widths(&font_key, first_cid, &widths, default_width);
             }
             self.font_requires_cmap_remap
-                .insert(font_name.to_string(), false);
+                .insert(font_key.clone(), false);
         }
 
         if let (Some(first_char), Some(widths)) =
             (font_dict_info.first_char, font_dict_info.widths.as_ref())
         {
             let _ = self.device.set_font_widths(
-                font_name,
+                &font_key,
                 first_char,
                 widths,
                 font_dict_info.default_width,
             );
         }
 
-        Ok(())
+        Ok(Some(font_key))
     }
 
     /// Resolve Type0 `/DescendantFonts` to the first CIDFont dictionary.
