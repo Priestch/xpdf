@@ -9,6 +9,8 @@ pub mod images;
 pub mod info;
 pub mod operators;
 pub mod outline;
+#[cfg(feature = "rendering")]
+pub mod render;
 pub mod structure;
 pub mod text;
 
@@ -91,6 +93,12 @@ pub fn run(ctx: &mut Ctx, command: &Command) {
         PageSizes => info::run_page_sizes(ctx),
         Images => images::run(ctx),
         Operators { summary, max } => operators::run(ctx, *summary, *max),
+        #[cfg(feature = "rendering")]
+        Render {
+            scale,
+            out_dir,
+            serial,
+        } => render::run(ctx, command),
         Stream(n) => structure::run_stream(ctx, *n),
         RotatePage { page, angle } => edit::run_rotate_page(ctx, *page, *angle),
         SetInfo { entries } => edit::run_set_info(ctx, entries.clone()),
@@ -138,6 +146,8 @@ pub fn run(ctx: &mut Ctx, command: &Command) {
         PageSizes => "page-sizes",
         Images => "images",
         Operators { .. } => "operators",
+        #[cfg(feature = "rendering")]
+        Render { .. } => "render",
         Stream(_) => "stream",
         RotatePage { .. } => "rotate-page",
         SetInfo { .. } => "set-info",

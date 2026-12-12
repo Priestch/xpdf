@@ -34,6 +34,12 @@ pub enum Command {
         summary: bool,
         max: Option<usize>,
     },
+    #[cfg(feature = "rendering")]
+    Render {
+        scale: f32,
+        out_dir: String,
+        serial: bool,
+    },
     Stream(u32),
     RotatePage {
         page: usize,
@@ -507,6 +513,44 @@ impl Args {
                 "outline" => command = Command::Outline,
                 "annotations" => command = Command::Annotations,
                 "images" => command = Command::Images,
+                #[cfg(feature = "rendering")]
+                "render" => {
+                    let mut scale = 1.0_f32;
+                    let mut out_dir = String::from("render-out");
+                    let mut serial = false;
+                    while i + 1 < raw.len() {
+                        match raw[i + 1].as_str() {
+                            "--scale" | "-s" => {
+                                i += 2;
+                                if i >= raw.len() {
+                                    return Err("--scale requires a number".into());
+                                }
+                                scale =
+                                    raw[i].parse().map_err(|_| "invalid scale value")?;
+                                if scale <= 0.0 {
+                                    return Err("scale must be positive".into());
+                                }
+                            }
+                            "--out" | "-o" => {
+                                i += 2;
+                                if i >= raw.len() {
+                                    return Err("--out requires a directory".into());
+                                }
+                                out_dir = raw[i].clone();
+                            }
+                            "--serial" => {
+                                i += 1;
+                                serial = true;
+                            }
+                            _ => break,
+                        }
+                    }
+                    command = Command::Render {
+                        scale,
+                        out_dir,
+                        serial,
+                    };
+                }
                 "fields" => command = Command::Fields,
                 "set-field" => {
                     i += 1;

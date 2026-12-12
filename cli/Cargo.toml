@@ -18,9 +18,13 @@ path = "src/main.rs"
 pdf-x-source-file = { path = "../pdf-x-source-file" }
 pdf-x-core = { path = "../pdf-x-core", features = ["jpeg-decoding"] }
 serde_json.workspace = true
+pdf-x-device-tinyskia = { path = "../pdf-x-device-tinyskia", optional = true }
+image = { workspace = true, optional = true }
 
 [features]
 default = ["jpeg-decoding", "crypto"]
+# Parallel page rendering (render_pages_to_images over ResolvedPage snapshots).
+rendering = ["dep:pdf-x-device-tinyskia", "dep:image", "pdf-x-core/rendering"]
 jpeg-decoding = ["pdf-x-core/jpeg-decoding"]
 png-decoding = ["pdf-x-core/png-decoding"]
 advanced-image-formats = ["pdf-x-core/advanced-image-formats"]
