@@ -30,6 +30,10 @@ impl<'a> SkiaDevice<'a> {
 
         self.path_subpath_open = false;
         self.path_has_ops = false;
+        if self.is_clip_empty() {
+            self.path_builder = PathBuilder::new();
+            return Ok(true);
+        }
         let path = match std::mem::replace(&mut self.path_builder, PathBuilder::new()).finish() {
             Some(path) => path,
             None => return Ok(false),

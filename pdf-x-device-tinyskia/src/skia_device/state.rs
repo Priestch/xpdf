@@ -9,8 +9,21 @@ impl<'a> SkiaDevice<'a> {
     }
 
     pub(super) fn restore_state(&mut self) {
-        if self.state_stack.len() > 1 {
-            self.state_stack.pop();
+        if self.state_stack.len() > 1
+            && let Some(popped) = self.state_stack.pop()
+        {
+            // Recycle `effective_mask` first so an aliased `clip_mask` or
+            // `soft_mask` drops to strong_count == 1 when no parent state
+            // shares it.
+            if let Some(bm) = popped.effective_mask {
+                self.recycle_bounded_mask(bm);
+            }
+            if let Some(bm) = popped.clip_mask {
+                self.recycle_bounded_mask(bm);
+            }
+            if let Some(bm) = popped.soft_mask {
+                self.recycle_bounded_mask(bm);
+            }
         }
     }
 
@@ -94,12 +107,16 @@ impl<'a> SkiaDevice<'a> {
 
     pub(super) fn set_soft_mask(&mut self, mask: Option<(&[u8], u32, u32)>) -> PDFResult<()> {
         match mask {
-            None => self.current_state_mut().set_soft_mask(None),
+            None => self.set_soft_mask_bounded(None),
             Some((data, w, h)) => {
-                if let Some(size) = tiny_skia::IntSize::from_wh(w, h) {
-                    if let Some(m) = Mask::from_vec(data.to_vec(), size) {
-                        self.current_state_mut().set_soft_mask(Some(Arc::new(m)));
-                    }
+                if let Some(size) = tiny_skia::IntSize::from_wh(w, h)
+                    && let Some(bounds) = MaskBounds::full(w, h)
+                    && let Some(m) = Mask::from_vec(data.to_vec(), size)
+                {
+                    self.set_soft_mask_bounded(Some(BoundedMask {
+                        mask: Arc::new(m),
+                        bounds,
+                    }));
                 }
             }
         }

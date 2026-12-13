@@ -105,6 +105,9 @@ impl<'a> SkiaDevice<'a> {
             .ok_or(PDFError::Generic("Failed to create IntSize".into()))?;
         let layer_bytes = self.pixmap.data_mut().to_vec();
         self.pixmap.data_mut().copy_from_slice(&saved);
+        if self.is_clip_empty() {
+            return Ok(());
+        }
         let Some(layer) = Pixmap::from_vec(layer_bytes, size) else {
             return Ok(());
         };

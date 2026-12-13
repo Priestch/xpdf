@@ -219,8 +219,9 @@ impl<'a> SkiaDevice<'a> {
         stroke_props: &StrokeProps,
     ) -> PDFResult<()> {
         // Empty clip: nothing to paint (skip before any path/mask work).
-        if self.current_state().clip_empty {
+        if self.is_clip_empty() {
             self.path_builder = PathBuilder::new();
+            self.path_subpath_open = false;
             self.path_has_ops = false;
             return Ok(());
         }
@@ -378,6 +379,11 @@ impl<'a> SkiaDevice<'a> {
             }
         };
 
+        // A real clip intersected with the empty region stays empty.
+        if self.current_state().clip_empty {
+            return Ok(());
+        }
+
         // Create the clip mask immediately using the current CTM
         // This ensures the mask is in the correct coordinate space
         let transform = self.current_state().transform;
@@ -387,20 +393,40 @@ impl<'a> SkiaDevice<'a> {
             FillRule::EvenOdd => SkiaFillRule::EvenOdd,
         };
 
-        if let Some(mut mask) = Mask::new(self.pixmap.width(), self.pixmap.height()) {
+        let (w, h) = (self.pixmap.width(), self.pixmap.height());
+        let Some(new_bounds) = MaskBounds::from_path(&path, raster_transform, w, h) else {
+            self.current_state_mut().clip_empty = true;
+            return Ok(());
+        };
+        let existing = self.current_state().clip_mask.clone();
+        let final_bounds = match &existing {
+            Some(ex) => match ex.bounds.intersect(new_bounds) {
+                Some(inter) => inter,
+                None => {
+                    self.current_state_mut().clip_empty = true;
+                    return Ok(());
+                }
+            },
+            None => new_bounds,
+        };
+
+        if let Some(mut mask) = self.acquire_clean_mask() {
             mask.fill_path(&path, fill_rule, true, raster_transform);
-            // A real clip intersected with the empty region stays empty.
-            if self.current_state().clip_empty {
-                return Ok(());
+            if let Some(ex) = existing {
+                if ex.mask.width() == w && ex.mask.height() == h {
+                    intersect_mask_in_place(&mut mask, new_bounds, &ex.mask, final_bounds);
+                } else {
+                    self.set_clip_mask_bounded(None);
+                    return Ok(());
+                }
             }
-            let next = match self.current_state().clip_mask.as_deref() {
-                Some(existing) => intersect_masks(existing, &mask).map(Arc::new),
-                None => Some(Arc::new(mask)),
-            };
-            self.current_state_mut().set_clip_mask(next);
+            self.set_clip_mask_bounded(Some(BoundedMask {
+                mask: Arc::new(mask),
+                bounds: final_bounds,
+            }));
         } else {
             // If mask creation failed, just don't clip
-            self.current_state_mut().set_clip_mask(None);
+            self.set_clip_mask_bounded(None);
         }
 
         Ok(())
@@ -425,10 +451,15 @@ impl<'a> SkiaDevice<'a> {
             }
         };
 
+        // A real stroke clip intersected with the empty region stays empty.
+        if self.current_state().clip_empty {
+            return Ok(());
+        }
         let transform = self.current_state().transform;
         let (path, raster_transform) = guard_band_device_path(&path, transform);
-        let Some(mut stroke_pixmap) = Pixmap::new(self.pixmap.width(), self.pixmap.height()) else {
-            self.current_state_mut().set_clip_mask(None);
+        let (w, h) = (self.pixmap.width(), self.pixmap.height());
+        let Some(mut stroke_pixmap) = Pixmap::new(w, h) else {
+            self.set_clip_mask_bounded(None);
             return Ok(());
         };
 
@@ -447,35 +478,29 @@ impl<'a> SkiaDevice<'a> {
         };
         stroke_pixmap.stroke_path(&path, &paint, &stroke, raster_transform, None);
 
-        let stroke_mask = Mask::from_pixmap(stroke_pixmap.as_ref(), MaskType::Alpha);
-        // A real stroke clip intersected with the empty region stays empty.
-        if self.current_state().clip_empty {
+        let mut stroke_mask = Mask::from_pixmap(stroke_pixmap.as_ref(), MaskType::Alpha);
+        let Some(full_bounds) = MaskBounds::full(w, h) else {
+            self.current_state_mut().clip_empty = true;
             return Ok(());
-        }
-        let next = match self.current_state().clip_mask.as_deref() {
-            Some(existing) => {
-                if existing.width() == stroke_mask.width()
-                    && existing.height() == stroke_mask.height()
-                {
-                    let combined: Vec<u8> = existing
-                        .data()
-                        .iter()
-                        .zip(stroke_mask.data().iter())
-                        .map(|(&a, &b)| a.min(b))
-                        .collect();
-                    Mask::from_vec(
-                        combined,
-                        tiny_skia::IntSize::from_wh(existing.width(), existing.height())
-                            .ok_or(PDFError::Generic("Invalid clip mask size".into()))?,
-                    )
-                    .map(Arc::new)
-                } else {
-                    Some(Arc::new(stroke_mask))
-                }
-            }
-            None => Some(Arc::new(stroke_mask)),
         };
-        self.current_state_mut().set_clip_mask(next);
+        let existing = self.current_state().clip_mask.clone();
+        let next = match existing {
+            Some(ex)
+                if ex.mask.width() == stroke_mask.width()
+                    && ex.mask.height() == stroke_mask.height() =>
+            {
+                intersect_mask_in_place(&mut stroke_mask, full_bounds, &ex.mask, ex.bounds);
+                Some(BoundedMask {
+                    mask: Arc::new(stroke_mask),
+                    bounds: ex.bounds,
+                })
+            }
+            _ => Some(BoundedMask {
+                mask: Arc::new(stroke_mask),
+                bounds: full_bounds,
+            }),
+        };
+        self.set_clip_mask_bounded(next);
 
         Ok(())
     }

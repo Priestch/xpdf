@@ -604,57 +604,141 @@ fn decode_be_cids(text_bytes: &[u8]) -> Vec<u16> {
         .collect()
 }
 
+/// Inclusive device-pixel bounding box `[x0..=x1] × [y0..=y1]` guaranteed to
+/// enclose every non-zero pixel of its paired `Mask`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MaskBounds {
+    pub(super) x0: u32,
+    pub(super) y0: u32,
+    pub(super) x1: u32,
+    pub(super) y1: u32,
+}
+
+impl MaskBounds {
+    pub(super) fn full(width: u32, height: u32) -> Option<Self> {
+        (width > 0 && height > 0).then_some(Self {
+            x0: 0,
+            y0: 0,
+            x1: width - 1,
+            y1: height - 1,
+        })
+    }
+
+    pub(super) fn intersect(self, other: Self) -> Option<Self> {
+        let x0 = self.x0.max(other.x0);
+        let y0 = self.y0.max(other.y0);
+        let x1 = self.x1.min(other.x1);
+        let y1 = self.y1.min(other.y1);
+        (x0 <= x1 && y0 <= y1).then_some(Self { x0, y0, x1, y1 })
+    }
+
+    /// Conservative device-space pixel bounding box of `path` under `transform`
+    /// (with a +2px anti-aliasing/rounding guard), clamped to the canvas.
+    /// Returns `None` when the path lies completely outside `[0..width) × [0..height)`.
+    /// Falls back to `full` if any transformed corner is non-finite.
+    pub(super) fn from_path(
+        path: &tiny_skia::Path,
+        transform: Transform,
+        width: u32,
+        height: u32,
+    ) -> Option<Self> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let r = path.bounds();
+        let corners = [
+            (r.left() as f64, r.top() as f64),
+            (r.right() as f64, r.top() as f64),
+            (r.left() as f64, r.bottom() as f64),
+            (r.right() as f64, r.bottom() as f64),
+        ];
+        let (sx, ky, kx, sy, tx, ty) = (
+            transform.sx as f64,
+            transform.ky as f64,
+            transform.kx as f64,
+            transform.sy as f64,
+            transform.tx as f64,
+            transform.ty as f64,
+        );
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for (px, py) in corners {
+            let dx = sx * px + kx * py + tx;
+            let dy = ky * px + sy * py + ty;
+            if !dx.is_finite() || !dy.is_finite() {
+                return Self::full(width, height);
+            }
+            min_x = min_x.min(dx);
+            min_y = min_y.min(dy);
+            max_x = max_x.max(dx);
+            max_y = max_y.max(dy);
+        }
+        Self::from_device_rect(min_x, min_y, max_x, max_y, 2.0, width, height)
+    }
+
+    /// Clamp a device-space float rect inflated by `guard_px` to canvas pixel
+    /// bounds. Returns `None` when completely outside the canvas.
+    pub(super) fn from_device_rect(
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+        guard_px: f64,
+        width: u32,
+        height: u32,
+    ) -> Option<Self> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+            return Self::full(width, height);
+        }
+        let x0 = (min_x - guard_px).floor();
+        let y0 = (min_y - guard_px).floor();
+        let x1 = (max_x + guard_px).ceil();
+        let y1 = (max_y + guard_px).ceil();
+        let max_w = (width - 1) as f64;
+        let max_h = (height - 1) as f64;
+        if x1 < 0.0 || y1 < 0.0 || x0 > max_w || y0 > max_h {
+            return None;
+        }
+        Some(Self {
+            x0: x0.clamp(0.0, max_w) as u32,
+            y0: y0.clamp(0.0, max_h) as u32,
+            x1: x1.clamp(0.0, max_w) as u32,
+            y1: y1.clamp(0.0, max_h) as u32,
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct BoundedMask {
+    pub(super) mask: Arc<Mask>,
+    pub(super) bounds: MaskBounds,
+}
+
 #[derive(Clone)]
 struct SkiaGraphicsState {
     transform: Transform,
-    clip_mask: Option<Arc<Mask>>,
-    /// Set when a degenerate path clipped to the EMPTY region (pdf.js bug
-    /// 1791583 `m W n`). Drawing under an empty clip is skipped outright.
+    clip_mask: Option<BoundedMask>,
+    /// Set when a degenerate, off-canvas, or disjoint clip path produces the
+    /// EMPTY clip region (pdf.js bug 1791583 `m W n`). Drawing under an empty
+    /// clip is skipped outright.
     clip_empty: bool,
     blend_mode: BlendMode,
-    soft_mask: Option<Arc<Mask>>,
+    soft_mask: Option<BoundedMask>,
     /// Cached `min(clip_mask, soft_mask)` (or whichever mask is active),
     /// recomputed only when `clip_mask` or `soft_mask` changes so every draw
     /// call and `save_state` (`q`) takes an O(1) `Arc::clone` instead of
     /// copying a full-canvas `Mask`.
-    effective_mask: Option<Arc<Mask>>,
+    effective_mask: Option<BoundedMask>,
+    /// Set when `clip_mask` and `soft_mask` have disjoint bounds (so their
+    /// intersection is empty, without permanently setting `clip_empty` in case
+    /// `soft_mask` is cleared later).
+    effective_empty: bool,
     opacity: f32,
-}
-
-impl SkiaGraphicsState {
-    fn set_clip_mask(&mut self, mask: Option<Arc<Mask>>) {
-        self.clip_mask = mask;
-        self.recompute_effective_mask();
-    }
-
-    fn set_soft_mask(&mut self, mask: Option<Arc<Mask>>) {
-        self.soft_mask = mask;
-        self.recompute_effective_mask();
-    }
-
-    fn recompute_effective_mask(&mut self) {
-        self.effective_mask = match (&self.clip_mask, &self.soft_mask) {
-            (Some(c), Some(s)) => {
-                if c.width() == s.width() && c.height() == s.height() {
-                    let combined: Vec<u8> = c
-                        .data()
-                        .iter()
-                        .zip(s.data().iter())
-                        .map(|(&a, &b)| a.min(b))
-                        .collect();
-                    tiny_skia::IntSize::from_wh(c.width(), c.height())
-                        .and_then(|sz| Mask::from_vec(combined, sz))
-                        .map(Arc::new)
-                        .or_else(|| Some(Arc::clone(c)))
-                } else {
-                    Some(Arc::clone(c))
-                }
-            }
-            (Some(c), None) => Some(Arc::clone(c)),
-            (None, Some(s)) => Some(Arc::clone(s)),
-            (None, None) => None,
-        };
-    }
 }
 
 #[derive(Clone)]
@@ -673,6 +757,7 @@ impl Default for SkiaGraphicsState {
             blend_mode: BlendMode::Normal,
             soft_mask: None,
             effective_mask: None,
+            effective_empty: false,
             opacity: 1.0,
         }
     }
@@ -1916,6 +2001,10 @@ pub struct SkiaDevice<'a> {
     colors_seen: std::collections::HashMap<String, usize>,
     /// Saved pixel data stack during offscreen rendering (for nested soft masks).
     offscreen_stack: Vec<Vec<u8>>,
+    /// Recycled all-zero full-canvas masks, cleared only within their dirty
+    /// `MaskBounds` on return so repeated `q <clip> ... Q` pairs avoid
+    /// multi-megabyte allocations and full-canvas zeroing.
+    mask_pool: Vec<Mask>,
     type3_glyph_depth: usize,
     standard_font_resolver: Option<fn(&str) -> Option<Vec<u8>>>,
     text_draw_override: Option<TextDrawOverride>,
@@ -2066,6 +2155,7 @@ impl<'a> SkiaDevice<'a> {
             #[cfg(feature = "debug-logging")]
             colors_seen: std::collections::HashMap::new(),
             offscreen_stack: Vec::new(),
+            mask_pool: Vec::new(),
             type3_glyph_depth: 0,
             standard_font_resolver: None,
             text_draw_override: None,
@@ -2155,8 +2245,129 @@ impl<'a> SkiaDevice<'a> {
         self.state_stack.last_mut().unwrap()
     }
 
+    pub(super) fn is_clip_empty(&self) -> bool {
+        let s = self.current_state();
+        s.clip_empty || s.effective_empty
+    }
+
     fn get_clip_mask(&self) -> Option<Arc<Mask>> {
+        self.current_state()
+            .effective_mask
+            .as_ref()
+            .map(|b| Arc::clone(&b.mask))
+    }
+
+    pub(super) fn get_effective_mask(&self) -> Option<BoundedMask> {
         self.current_state().effective_mask.clone()
+    }
+
+    /// Pop a guaranteed all-zero canvas-sized `Mask` from the pool, or allocate
+    /// a fresh one if the pool is empty.
+    pub(super) fn acquire_clean_mask(&mut self) -> Option<Mask> {
+        let (w, h) = (self.pixmap.width(), self.pixmap.height());
+        if let Some(mask) = self.mask_pool.pop() {
+            debug_assert_eq!(mask.width(), w);
+            debug_assert_eq!(mask.height(), h);
+            return Some(mask);
+        }
+        Mask::new(w, h)
+    }
+
+    /// Return a `BoundedMask` to the pool if this is the sole remaining `Arc`
+    /// owner, zeroing only the pixels inside `bm.bounds`.
+    pub(super) fn recycle_bounded_mask(&mut self, bm: BoundedMask) {
+        const MAX_POOLED_MASKS: usize = 8;
+        if self.mask_pool.len() >= MAX_POOLED_MASKS {
+            return;
+        }
+        let (w, h) = (self.pixmap.width(), self.pixmap.height());
+        if let Ok(mut mask) = Arc::try_unwrap(bm.mask)
+            && mask.width() == w
+            && mask.height() == h
+        {
+            clear_mask_rect(&mut mask, bm.bounds);
+            self.mask_pool.push(mask);
+        }
+    }
+
+    pub(super) fn set_clip_mask_bounded(&mut self, mask: Option<BoundedMask>) {
+        // Drop `effective_mask` before replacing `clip_mask` so that when
+        // `effective_mask` was an alias of `clip_mask`, `Arc::try_unwrap` sees
+        // strong_count == 1 and can recycle the buffer.
+        let old_eff = self.current_state_mut().effective_mask.take();
+        let old_clip = std::mem::replace(&mut self.current_state_mut().clip_mask, mask);
+        if let Some(bm) = old_eff {
+            self.recycle_bounded_mask(bm);
+        }
+        if let Some(bm) = old_clip {
+            self.recycle_bounded_mask(bm);
+        }
+        self.recompute_effective_mask();
+    }
+
+    pub(super) fn set_soft_mask_bounded(&mut self, mask: Option<BoundedMask>) {
+        let old_eff = self.current_state_mut().effective_mask.take();
+        let old_soft = std::mem::replace(&mut self.current_state_mut().soft_mask, mask);
+        if let Some(bm) = old_eff {
+            self.recycle_bounded_mask(bm);
+        }
+        if let Some(bm) = old_soft {
+            self.recycle_bounded_mask(bm);
+        }
+        self.recompute_effective_mask();
+    }
+
+    fn recompute_effective_mask(&mut self) {
+        let old_eff = self.current_state_mut().effective_mask.take();
+        if let Some(bm) = old_eff {
+            self.recycle_bounded_mask(bm);
+        }
+
+        let (clip, soft) = {
+            let s = self.current_state();
+            (s.clip_mask.clone(), s.soft_mask.clone())
+        };
+        let (next_eff, next_empty) = match (clip, soft) {
+            (Some(c), Some(s)) => {
+                if c.mask.width() == s.mask.width() && c.mask.height() == s.mask.height() {
+                    if let Some(inter) = c.bounds.intersect(s.bounds) {
+                        if c.mask.width() == self.pixmap.width()
+                            && c.mask.height() == self.pixmap.height()
+                            && let Some(mut out) = self.acquire_clean_mask()
+                        {
+                            intersect_masks_into(&mut out, &c.mask, &s.mask, inter);
+                            (
+                                Some(BoundedMask {
+                                    mask: Arc::new(out),
+                                    bounds: inter,
+                                }),
+                                false,
+                            )
+                        } else if let Some(m) = intersect_masks(&c.mask, &s.mask) {
+                            (
+                                Some(BoundedMask {
+                                    mask: Arc::new(m),
+                                    bounds: inter,
+                                }),
+                                false,
+                            )
+                        } else {
+                            (Some(c), false)
+                        }
+                    } else {
+                        (None, true)
+                    }
+                } else {
+                    (Some(c), false)
+                }
+            }
+            (Some(c), None) => (Some(c), false),
+            (None, Some(s)) => (Some(s), false),
+            (None, None) => (None, false),
+        };
+        let s = self.current_state_mut();
+        s.effective_mask = next_eff;
+        s.effective_empty = next_empty;
     }
 
     fn paint_text_path(
@@ -2170,6 +2381,9 @@ impl<'a> SkiaDevice<'a> {
         user_to_device: Transform,
         clip_mask: Option<&Mask>,
     ) {
+        if self.is_clip_empty() {
+            return;
+        }
         let blend_mode = self.current_state().blend_mode;
         let opacity = self.current_state().opacity;
         let fill_rule = SkiaFillRule::Winding;
@@ -2228,6 +2442,84 @@ impl<'a> SkiaDevice<'a> {
             self.pixmap
                 .fill_path(path, &sk_paint, fill_rule, path_to_device, clip_mask);
         }
+    }
+}
+
+/// Zero every pixel inside `bounds` (inclusive).
+fn clear_mask_rect(mask: &mut Mask, bounds: MaskBounds) {
+    let w = mask.width() as usize;
+    let data = mask.data_mut();
+    let x0 = bounds.x0 as usize;
+    let x1 = bounds.x1 as usize;
+    for y in bounds.y0 as usize..=bounds.y1 as usize {
+        let row = y * w;
+        data[row + x0..=row + x1].fill(0);
+    }
+}
+
+/// Write `min(a, b)` into an all-zero `out` mask strictly within `inter`.
+fn intersect_masks_into(out: &mut Mask, a: &Mask, b: &Mask, inter: MaskBounds) {
+    let w = out.width() as usize;
+    let out_data = out.data_mut();
+    let a_data = a.data();
+    let b_data = b.data();
+    let x0 = inter.x0 as usize;
+    let x1 = inter.x1 as usize;
+    for y in inter.y0 as usize..=inter.y1 as usize {
+        let row = y * w;
+        let dst = &mut out_data[row + x0..=row + x1];
+        let sa = &a_data[row + x0..=row + x1];
+        let sb = &b_data[row + x0..=row + x1];
+        for i in 0..dst.len() {
+            dst[i] = sa[i].min(sb[i]);
+        }
+    }
+}
+
+/// Intersect `dst` (which is guaranteed zero outside `dst_dirty`) with `src`
+/// (which is guaranteed zero outside `inter ⊆ dst_dirty`) in place, leaving
+/// `dst` zero everywhere outside `inter` and `min(dst, src)` inside `inter`.
+pub(super) fn intersect_mask_in_place(
+    dst: &mut Mask,
+    dst_dirty: MaskBounds,
+    src: &Mask,
+    inter: MaskBounds,
+) {
+    debug_assert_eq!(dst.width(), src.width());
+    debug_assert_eq!(dst.height(), src.height());
+    let w = dst.width() as usize;
+    let dst_data = dst.data_mut();
+    let src_data = src.data();
+
+    let dx0 = dst_dirty.x0 as usize;
+    let dx1 = dst_dirty.x1 as usize;
+    let ix0 = inter.x0 as usize;
+    let ix1 = inter.x1 as usize;
+
+    // Rows strictly above `inter`
+    for y in dst_dirty.y0 as usize..inter.y0 as usize {
+        let row = y * w;
+        dst_data[row + dx0..=row + dx1].fill(0);
+    }
+    // Rows inside `inter`: zero left/right strips, min the middle
+    for y in inter.y0 as usize..=inter.y1 as usize {
+        let row = y * w;
+        if dx0 < ix0 {
+            dst_data[row + dx0..row + ix0].fill(0);
+        }
+        let d_mid = &mut dst_data[row + ix0..=row + ix1];
+        let s_mid = &src_data[row + ix0..=row + ix1];
+        for i in 0..d_mid.len() {
+            d_mid[i] = d_mid[i].min(s_mid[i]);
+        }
+        if ix1 < dx1 {
+            dst_data[row + ix1 + 1..=row + dx1].fill(0);
+        }
+    }
+    // Rows strictly below `inter`
+    for y in (inter.y1 as usize + 1)..=dst_dirty.y1 as usize {
+        let row = y * w;
+        dst_data[row + dx0..=row + dx1].fill(0);
     }
 }
 
@@ -3021,5 +3313,333 @@ impl<'a> Device for SkiaDevice<'a> {
             y_step,
             tile_bounds,
         )
+    }
+}
+
+#[cfg(test)]
+mod mask_and_shading_tests {
+    use super::*;
+    use pdf_x_core::rendering::shading::{
+        Shading, ShadingColorSpace, ShadingFunction, ShadingKind, ShadingTriangle, ShadingVertex,
+    };
+
+    #[test]
+    fn mask_pool_recycles_clean_zero_buffers_and_handles_nested_and_disjoint_clips() {
+        let mut pixmap = Pixmap::new(64, 64).expect("failed to allocate test pixmap");
+        pixmap.fill(tiny_skia::Color::WHITE);
+        let mut font_cache = HashMap::new();
+        let mut dev = SkiaDevice::new(pixmap.as_mut(), &mut font_cache);
+
+        // Save, clip to [8..24, 10..30], restore -> mask is recycled and all-zero.
+        dev.save_state();
+        dev.begin_path();
+        dev.rect(8.0, 10.0, 16.0, 20.0);
+        dev.clip_path(FillRule::NonZero)
+            .expect("clip_path unexpectedly failed");
+        dev.restore_state();
+
+        assert_eq!(
+            dev.mask_pool.len(),
+            1,
+            "restored sole-owner clip mask was not recycled into mask_pool"
+        );
+        assert!(
+            dev.mask_pool[0].data().iter().all(|&b| b == 0),
+            "recycled mask retained non-zero pixels outside cleared MaskBounds"
+        );
+
+        // Nested intersecting clip: [10..30, 10..30] ∩ [20..40, 20..40] = [20..30, 20..30].
+        dev.save_state();
+        dev.begin_path();
+        dev.rect(10.0, 10.0, 20.0, 20.0);
+        dev.clip_path(FillRule::NonZero)
+            .expect("outer clip_path failed");
+        dev.begin_path();
+        dev.rect(20.0, 20.0, 20.0, 20.0);
+        dev.clip_path(FillRule::NonZero)
+            .expect("inner clip_path failed");
+        dev.begin_path();
+        dev.rect(0.0, 0.0, 64.0, 64.0);
+        dev.draw_path(
+            PathDrawMode::Fill(FillRule::NonZero),
+            &pdf_x_core::rendering::Paint::from_color(pdf_x_core::rendering::Color::rgb(255, 0, 0)),
+            &StrokeProps::default(),
+        )
+        .expect("fill under nested clip failed");
+
+        // Disjoint nested clip should mark clip_empty without painting.
+        dev.save_state();
+        dev.begin_path();
+        dev.rect(45.0, 45.0, 10.0, 10.0);
+        dev.clip_path(FillRule::NonZero)
+            .expect("disjoint clip_path failed");
+        assert!(
+            dev.is_clip_empty(),
+            "disjoint clip intersection failed to set empty clip state"
+        );
+        dev.begin_path();
+        dev.rect(0.0, 0.0, 64.0, 64.0);
+        dev.draw_path(
+            PathDrawMode::Fill(FillRule::NonZero),
+            &pdf_x_core::rendering::Paint::from_color(pdf_x_core::rendering::Color::rgb(0, 255, 0)),
+            &StrokeProps::default(),
+        )
+        .expect("fill under disjoint clip failed");
+        dev.restore_state();
+        dev.restore_state();
+
+        for m in &dev.mask_pool {
+            assert!(
+                m.data().iter().all(|&b| b == 0),
+                "pooled mask retained non-zero pixels after nested clip restore"
+            );
+        }
+        drop(dev);
+
+        // Inside [20..30, 20..30]: red; inside [10..20, 10..20] and [45..55, 45..55]: white.
+        let px = |x: u32, y: u32| {
+            let i = (y * 64 + x) as usize * 4;
+            &pixmap.data()[i..i + 4]
+        };
+        assert_eq!(
+            px(25, 25),
+            &[255, 0, 0, 255],
+            "pixel inside nested clip intersection was not painted red"
+        );
+        assert_eq!(
+            px(15, 15),
+            &[255, 255, 255, 255],
+            "pixel outside inner clip was unexpectedly painted"
+        );
+        assert_eq!(
+            px(50, 50),
+            &[255, 255, 255, 255],
+            "pixel under disjoint clip was unexpectedly painted"
+        );
+    }
+
+    #[test]
+    fn non_mesh_shading_respects_bbox_clip_and_background() {
+        let mk_shading = |background: Option<Vec<f64>>| Shading {
+            n_components: 3,
+            color_space: ShadingColorSpace::DeviceRGB,
+            bbox: Some([10.0, 10.0, 20.0, 20.0]),
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            background,
+            use_root_ctm: false,
+            kind: ShadingKind::Axial {
+                x0: 10.0,
+                y0: 10.0,
+                x1: 20.0,
+                y1: 10.0,
+                t0: 0.0,
+                t1: 1.0,
+                function: ShadingFunction::Exponential {
+                    c0: vec![1.0, 0.0, 0.0],
+                    c1: vec![0.0, 0.0, 1.0],
+                    n: 1.0,
+                },
+                extend_start: true,
+                extend_end: true,
+            },
+        };
+        let ctm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+        // Without /Background: pixels outside /BBox stay white.
+        let mut pix_no_bg = Pixmap::new(40, 40).expect("failed to allocate pixmap");
+        pix_no_bg.fill(tiny_skia::Color::WHITE);
+        let mut fc = HashMap::new();
+        {
+            let mut dev = SkiaDevice::new(pix_no_bg.as_mut(), &mut fc);
+            dev.draw_shading(&mk_shading(None), &ctm)
+                .expect("draw_shading without background failed");
+        }
+        let px_no_bg = |x: u32, y: u32| {
+            let i = (y * 40 + x) as usize * 4;
+            &pix_no_bg.data()[i..i + 4]
+        };
+        assert_eq!(
+            px_no_bg(5, 5),
+            &[255, 255, 255, 255],
+            "pixel outside /BBox without /Background was unexpectedly painted"
+        );
+        assert_ne!(
+            px_no_bg(15, 15),
+            &[255, 255, 255, 255],
+            "pixel inside /BBox was not shaded"
+        );
+
+        // With /Background (green) + clip [0..30, 0..30]: outside /BBox inside clip is green,
+        // outside clip stays white.
+        let mut pix_bg = Pixmap::new(40, 40).expect("failed to allocate pixmap");
+        pix_bg.fill(tiny_skia::Color::WHITE);
+        {
+            let mut dev = SkiaDevice::new(pix_bg.as_mut(), &mut fc);
+            dev.begin_path();
+            dev.rect(0.0, 0.0, 30.0, 30.0);
+            dev.clip_path(FillRule::NonZero).expect("clip_path failed");
+            dev.draw_shading(&mk_shading(Some(vec![0.0, 1.0, 0.0])), &ctm)
+                .expect("draw_shading with background failed");
+        }
+        let px_bg = |x: u32, y: u32| {
+            let i = (y * 40 + x) as usize * 4;
+            &pix_bg.data()[i..i + 4]
+        };
+        assert_eq!(
+            px_bg(5, 5),
+            &[0, 255, 0, 255],
+            "pixel outside /BBox inside clip did not receive /Background color"
+        );
+        assert_eq!(
+            px_bg(35, 35),
+            &[255, 255, 255, 255],
+            "pixel outside clip received /Background color"
+        );
+    }
+
+    #[test]
+    fn mixed_mesh_with_degenerate_and_sliver_matches_direct_sample_byte_for_byte() {
+        let shading = Shading {
+            n_components: 3,
+            color_space: ShadingColorSpace::DeviceRGB,
+            bbox: None,
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            background: Some(vec![0.1, 0.2, 0.3]),
+            use_root_ctm: false,
+            kind: ShadingKind::TriangleMesh {
+                triangles: vec![
+                    // Zero-area degenerate triangle (must be skipped)
+                    ShadingTriangle {
+                        p0: ShadingVertex {
+                            x: 2.0,
+                            y: 2.0,
+                            components: vec![1.0, 1.0, 0.0],
+                        },
+                        p1: ShadingVertex {
+                            x: 10.0,
+                            y: 10.0,
+                            components: vec![1.0, 1.0, 0.0],
+                        },
+                        p2: ShadingVertex {
+                            x: 18.0,
+                            y: 18.0,
+                            components: vec![1.0, 1.0, 0.0],
+                        },
+                    },
+                    // Near-parallel sliver triangle (unstable)
+                    ShadingTriangle {
+                        p0: ShadingVertex {
+                            x: 0.0,
+                            y: 5.0,
+                            components: vec![0.0, 1.0, 0.0],
+                        },
+                        p1: ShadingVertex {
+                            x: 40.0,
+                            y: 5.0,
+                            components: vec![0.0, 0.5, 0.5],
+                        },
+                        p2: ShadingVertex {
+                            x: 40.0,
+                            y: 5.0 + 1e-5,
+                            components: vec![0.0, 0.0, 1.0],
+                        },
+                    },
+                    // Normal triangles (overlapping to verify first-triangle-wins)
+                    ShadingTriangle {
+                        p0: ShadingVertex {
+                            x: 5.0,
+                            y: 5.0,
+                            components: vec![1.0, 0.0, 0.0],
+                        },
+                        p1: ShadingVertex {
+                            x: 35.0,
+                            y: 5.0,
+                            components: vec![0.0, 1.0, 0.0],
+                        },
+                        p2: ShadingVertex {
+                            x: 20.0,
+                            y: 35.0,
+                            components: vec![0.0, 0.0, 1.0],
+                        },
+                    },
+                    ShadingTriangle {
+                        p0: ShadingVertex {
+                            x: 10.0,
+                            y: 10.0,
+                            components: vec![0.9, 0.9, 0.9],
+                        },
+                        p1: ShadingVertex {
+                            x: 38.0,
+                            y: 10.0,
+                            components: vec![0.9, 0.9, 0.9],
+                        },
+                        p2: ShadingVertex {
+                            x: 25.0,
+                            y: 38.0,
+                            components: vec![0.9, 0.9, 0.9],
+                        },
+                    },
+                ],
+                function: None,
+            },
+        };
+        let ctm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let (w, h) = (40u32, 40u32);
+
+        // Reference: direct per-pixel `Shading::sample` over clipped region [4..36, 4..36].
+        let mut expected = Pixmap::new(w, h).expect("failed to allocate expected pixmap");
+        expected.fill(tiny_skia::Color::WHITE);
+        let mut actual = Pixmap::new(w, h).expect("failed to allocate actual pixmap");
+        actual.fill(tiny_skia::Color::WHITE);
+        let mut fc = HashMap::new();
+        {
+            let mut dev = SkiaDevice::new(actual.as_mut(), &mut fc);
+            dev.begin_path();
+            dev.rect(4.0, 4.0, 32.0, 32.0);
+            dev.clip_path(FillRule::NonZero).expect("clip_path failed");
+            let mask_copy = dev
+                .get_clip_mask()
+                .expect("clip_path unexpectedly left no clip mask");
+            dev.draw_shading(&shading, &ctm)
+                .expect("draw_shading failed");
+
+            let mask_data = mask_copy.data();
+            let offset = if shading.uses_pixel_center_sampling() {
+                0.5f32
+            } else {
+                0.0f32
+            };
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = (y * w + x) as usize;
+                    let a = mask_data[idx];
+                    if a == 0 {
+                        continue;
+                    }
+                    if let Some(rgba) =
+                        shading.sample((x as f32 + offset) as f64, (y as f32 + offset) as f64)
+                    {
+                        let off = idx * 4;
+                        let alpha = (rgba.3 as f32 / 255.0) * (a as f32 / 255.0);
+                        let inv = 1.0 - alpha;
+                        let d = expected.data_mut();
+                        d[off] = (rgba.0 as f32 * alpha + d[off] as f32 * inv).round() as u8;
+                        d[off + 1] =
+                            (rgba.1 as f32 * alpha + d[off + 1] as f32 * inv).round() as u8;
+                        d[off + 2] =
+                            (rgba.2 as f32 * alpha + d[off + 2] as f32 * inv).round() as u8;
+                        d[off + 3] = ((alpha + (d[off + 3] as f32 / 255.0) * inv) * 255.0)
+                            .round()
+                            .min(255.0) as u8;
+                    }
+                }
+            }
+        }
+
+        assert_eq!(
+            actual.data(),
+            expected.data(),
+            "draw_mesh_shading with degenerate+sliver+overlapping triangles diverged from direct Shading::sample"
+        );
     }
 }

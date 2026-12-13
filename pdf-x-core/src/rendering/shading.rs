@@ -211,14 +211,62 @@ impl ShadingTriangle {
         )
     }
 
+    /// Precompute per-triangle barycentric state once before scanning a
+    /// triangle's pixel bounding box. Returns `None` for degenerate triangles
+    /// (`denom.abs() < 1e-12`), for which [`Self::sample`] always returns
+    /// `None`.
+    pub fn prepare(&self) -> Option<PreparedShadingTriangle> {
+        let ax = self.p0.x;
+        let ay = self.p0.y;
+        let v0x = self.p1.x - ax;
+        let v0y = self.p1.y - ay;
+        let v1x = self.p2.x - ax;
+        let v1y = self.p2.y - ay;
+        let d00 = v0x * v0x + v0y * v0y;
+        let d01 = v0x * v1x + v0y * v1y;
+        let d11 = v1x * v1x + v1y * v1y;
+        let denom = d00 * d11 - d01 * d01;
+        if denom.abs() < 1e-12 {
+            return None;
+        }
+        let n = self
+            .p0
+            .components
+            .len()
+            .min(self.p1.components.len())
+            .min(self.p2.components.len());
+        if n == 0 {
+            return None;
+        }
+        let scale = d00
+            .abs()
+            .max(d01.abs())
+            .max(d11.abs())
+            .max(f64::MIN_POSITIVE);
+        Some(PreparedShadingTriangle {
+            ax,
+            ay,
+            v0x,
+            v0y,
+            v1x,
+            v1y,
+            d00,
+            d01,
+            d11,
+            denom,
+            n,
+            unstable: denom.abs() <= 1e-7 * scale,
+        })
+    }
+
     /// A near-degenerate sliver (two vertices nearly coincident, edge vectors
     /// nearly parallel) passes the `denom.abs() < 1e-12` guard but its
     /// barycentric containment region stretches across the plane — far-away
     /// points can numerically land "inside" it. Per-triangle bbox pruning
     /// cannot reproduce that behavior (found on pdfjs/issue18816: a sliver
     /// triangle captured pixels 150 units from its vertices), so callers
-    /// accelerating the linear scan must fall back to it when any triangle
-    /// reports unstable.
+    /// accelerating the linear scan must scan the full active region for
+    /// unstable triangles rather than pruning them to their vertex bbox.
     pub fn numerically_unstable(&self) -> bool {
         let ax = self.p0.x;
         let ay = self.p0.y;
@@ -230,12 +278,67 @@ impl ShadingTriangle {
         let d01 = v0x * v1x + v0y * v1y;
         let d11 = v1x * v1x + v1y * v1y;
         let denom = d00 * d11 - d01 * d01;
+        if denom.abs() < 1e-12 {
+            return false;
+        }
         let scale = d00
             .abs()
             .max(d01.abs())
             .max(d11.abs())
             .max(f64::MIN_POSITIVE);
         denom.abs() <= 1e-7 * scale
+    }
+}
+
+/// Precomputed barycentric constants for one non-degenerate [`ShadingTriangle`].
+///
+/// Produces bit-identical results to [`ShadingTriangle::sample`] while hoisting
+/// edge vectors and denominator outside the per-pixel loop and reusing the
+/// caller's output buffer.
+#[derive(Debug, Clone, Copy)]
+pub struct PreparedShadingTriangle {
+    ax: f64,
+    ay: f64,
+    v0x: f64,
+    v0y: f64,
+    v1x: f64,
+    v1y: f64,
+    d00: f64,
+    d01: f64,
+    d11: f64,
+    denom: f64,
+    n: usize,
+    unstable: bool,
+}
+
+impl PreparedShadingTriangle {
+    /// Whether this triangle is a numerically-unstable sliver whose containment
+    /// region cannot safely be pruned to its vertex bounding box.
+    pub fn is_unstable(&self) -> bool {
+        self.unstable
+    }
+
+    /// Evaluate the triangle at `(x, y)` in shading space, writing interpolated
+    /// color components into `out` and returning `true` on hit.
+    pub fn sample_into(&self, tri: &ShadingTriangle, x: f64, y: f64, out: &mut Vec<f64>) -> bool {
+        let v2x = x - self.ax;
+        let v2y = y - self.ay;
+        let d20 = v2x * self.v0x + v2y * self.v0y;
+        let d21 = v2x * self.v1x + v2y * self.v1y;
+        let v = (self.d11 * d20 - self.d01 * d21) / self.denom;
+        let w = (self.d00 * d21 - self.d01 * d20) / self.denom;
+        let u = 1.0 - v - w;
+        const EPS: f64 = -1e-6;
+        if u < EPS || v < EPS || w < EPS {
+            return false;
+        }
+        out.clear();
+        for i in 0..self.n {
+            out.push(
+                u * tri.p0.components[i] + v * tri.p1.components[i] + w * tri.p2.components[i],
+            );
+        }
+        true
     }
 }
 
@@ -1142,7 +1245,7 @@ fn decode_l(l: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ShadingFunction, calrgb_to_rgb};
+    use super::{ShadingFunction, ShadingTriangle, ShadingVertex, calrgb_to_rgb};
 
     fn reflected_gray_function() -> ShadingFunction {
         ShadingFunction::PostScript {
@@ -1245,6 +1348,99 @@ dup dup 0 gt exch 1 le and {
         assert!(
             mid_linear[0] < mid_gamma1[0],
             "gamma=2 should darken vs gamma=1"
+        );
+    }
+
+    #[test]
+    fn prepared_triangle_matches_sample_and_classifies_degenerate_vs_sliver() {
+        let normal = ShadingTriangle {
+            p0: ShadingVertex {
+                x: 0.0,
+                y: 0.0,
+                components: vec![1.0, 0.0, 0.0],
+            },
+            p1: ShadingVertex {
+                x: 10.0,
+                y: 0.0,
+                components: vec![0.0, 1.0, 0.0],
+            },
+            p2: ShadingVertex {
+                x: 0.0,
+                y: 10.0,
+                components: vec![0.0, 0.0, 1.0],
+            },
+        };
+        let prep = normal
+            .prepare()
+            .expect("non-degenerate triangle unexpectedly failed to prepare");
+        assert!(
+            !prep.is_unstable(),
+            "well-conditioned triangle unexpectedly flagged as unstable"
+        );
+        let mut out = Vec::new();
+        for &(x, y) in &[(2.0, 3.0), (0.0, 0.0), (5.0, 5.0), (9.0, 9.0), (-1.0, 2.0)] {
+            let expected = normal.sample(x, y);
+            let hit = prep.sample_into(&normal, x, y, &mut out);
+            assert_eq!(
+                hit.then(|| out.clone()),
+                expected,
+                "PreparedShadingTriangle::sample_into diverged from ShadingTriangle::sample at ({x}, {y})"
+            );
+        }
+
+        // Collinear zero-area triangle: denom == 0 < 1e-12, so sample() always
+        // returns None, prepare() skips it, and numerically_unstable() is false.
+        let degenerate = ShadingTriangle {
+            p0: ShadingVertex {
+                x: 1.0,
+                y: 1.0,
+                components: vec![0.5],
+            },
+            p1: ShadingVertex {
+                x: 5.0,
+                y: 5.0,
+                components: vec![0.5],
+            },
+            p2: ShadingVertex {
+                x: 9.0,
+                y: 9.0,
+                components: vec![0.5],
+            },
+        };
+        assert!(
+            degenerate.prepare().is_none(),
+            "zero-area triangle unexpectedly produced a PreparedShadingTriangle"
+        );
+        assert!(
+            !degenerate.numerically_unstable(),
+            "zero-area triangle (denom < 1e-12) unexpectedly reported numerically_unstable"
+        );
+
+        // Near-parallel sliver: denom >= 1e-12 yet denom <= 1e-7 * scale.
+        // Edges (100, 0) and (100, 1e-5) -> d00 = 1e4, denom = (100 * 1e-5)^2 = 1e-6 <= 1e-7 * 1e4 = 1e-3.
+        let sliver = ShadingTriangle {
+            p0: ShadingVertex {
+                x: 0.0,
+                y: 0.0,
+                components: vec![1.0],
+            },
+            p1: ShadingVertex {
+                x: 100.0,
+                y: 0.0,
+                components: vec![0.5],
+            },
+            p2: ShadingVertex {
+                x: 100.0,
+                y: 1e-5,
+                components: vec![0.0],
+            },
+        };
+        let sliver_prep = sliver
+            .prepare()
+            .expect("sliver with denom >= 1e-12 unexpectedly failed to prepare");
+        assert!(
+            sliver_prep.is_unstable() && sliver.numerically_unstable(),
+            "near-parallel sliver failed to report unstable"
         );
     }
 }

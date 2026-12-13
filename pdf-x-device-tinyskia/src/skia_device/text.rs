@@ -972,15 +972,40 @@ impl<'a> SkiaDevice<'a> {
             return Ok(());
         };
 
+        if self.current_state().clip_empty {
+            return Ok(());
+        }
         if let Some(path) = builder.finish() {
-            if let Some(mut mask) = Mask::new(self.pixmap.width(), self.pixmap.height()) {
+            let (w, h) = (self.pixmap.width(), self.pixmap.height());
+            let Some(new_bounds) = MaskBounds::from_path(&path, Transform::identity(), w, h) else {
+                self.current_state_mut().clip_empty = true;
+                return Ok(());
+            };
+            let existing = self.current_state().clip_mask.clone();
+            let final_bounds = match &existing {
+                Some(ex) => match ex.bounds.intersect(new_bounds) {
+                    Some(inter) => inter,
+                    None => {
+                        self.current_state_mut().clip_empty = true;
+                        return Ok(());
+                    }
+                },
+                None => new_bounds,
+            };
+            if let Some(mut mask) = self.acquire_clean_mask() {
                 mask.fill_path(&path, SkiaFillRule::Winding, false, Transform::identity());
-
-                let next = match self.current_state().clip_mask.as_deref() {
-                    Some(existing) => intersect_masks(existing, &mask).map(Arc::new),
-                    None => Some(Arc::new(mask)),
-                };
-                self.current_state_mut().set_clip_mask(next);
+                if let Some(ex) = existing {
+                    if ex.mask.width() == w && ex.mask.height() == h {
+                        intersect_mask_in_place(&mut mask, new_bounds, &ex.mask, final_bounds);
+                    } else {
+                        self.set_clip_mask_bounded(None);
+                        return Ok(());
+                    }
+                }
+                self.set_clip_mask_bounded(Some(BoundedMask {
+                    mask: Arc::new(mask),
+                    bounds: final_bounds,
+                }));
             }
         }
 
