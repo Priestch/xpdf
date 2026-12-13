@@ -4,7 +4,9 @@ use super::*;
 
 impl<'a> SkiaDevice<'a> {
     pub(super) fn begin_offscreen(&mut self) -> PDFResult<()> {
-        self.offscreen_stack.push(self.pixmap.data_mut().to_vec());
+        let permit = pdf_x_core::rendering::budget::acquire(self.pixmap.data_mut().len());
+        self.offscreen_stack
+            .push((self.pixmap.data_mut().to_vec(), permit));
         self.pixmap.data_mut().fill(0);
         Ok(())
     }
@@ -14,7 +16,7 @@ impl<'a> SkiaDevice<'a> {
         luminosity: bool,
         backdrop: Option<[u8; 3]>,
     ) -> Option<(Vec<u8>, u32, u32)> {
-        let saved = self.offscreen_stack.pop()?;
+        let (saved, _permit) = self.offscreen_stack.pop()?;
         let w = self.pixmap.width();
         let h = self.pixmap.height();
         let src = self.pixmap.data_mut();
@@ -63,12 +65,11 @@ impl<'a> SkiaDevice<'a> {
         width: u32,
         height: u32,
     ) -> Option<Vec<u8>> {
-        let saved = self.offscreen_stack.pop()?;
+        let (saved, _permit) = self.offscreen_stack.pop()?;
         let w = self.pixmap.width();
         let h = self.pixmap.height();
         let copy_w = width.min(w);
         let copy_h = height.min(h);
-        let src = self.pixmap.data_mut().to_vec();
         let mut rgba = vec![
             0;
             (width as usize)
@@ -76,12 +77,15 @@ impl<'a> SkiaDevice<'a> {
                 .saturating_mul(4)
         ];
 
-        for y in 0..copy_h as usize {
-            let src_start = y * w as usize * 4;
-            let src_end = src_start + copy_w as usize * 4;
-            let dst_start = y * width as usize * 4;
-            let dst_end = dst_start + copy_w as usize * 4;
-            rgba[dst_start..dst_end].copy_from_slice(&src[src_start..src_end]);
+        {
+            let src = self.pixmap.data_mut();
+            for y in 0..copy_h as usize {
+                let src_start = y * w as usize * 4;
+                let src_end = src_start + copy_w as usize * 4;
+                let dst_start = y * width as usize * 4;
+                let dst_end = dst_start + copy_w as usize * 4;
+                rgba[dst_start..dst_end].copy_from_slice(&src[src_start..src_end]);
+            }
         }
 
         self.pixmap.data_mut().copy_from_slice(&saved);
@@ -89,7 +93,7 @@ impl<'a> SkiaDevice<'a> {
     }
 
     pub(super) fn end_offscreen_composite(&mut self, opacity: f64) -> PDFResult<()> {
-        let Some(saved) = self.offscreen_stack.pop() else {
+        let Some((saved, _permit)) = self.offscreen_stack.pop() else {
             return Ok(());
         };
         let opacity = (opacity as f32).clamp(0.0, 1.0);
@@ -105,6 +109,7 @@ impl<'a> SkiaDevice<'a> {
             .ok_or(PDFError::Generic("Failed to create IntSize".into()))?;
         let layer_bytes = self.pixmap.data_mut().to_vec();
         self.pixmap.data_mut().copy_from_slice(&saved);
+        drop(saved);
         if self.is_clip_empty() {
             return Ok(());
         }

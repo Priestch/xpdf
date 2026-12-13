@@ -7,7 +7,15 @@
 //! across worker threads so peak RSS stays bounded without changing any pixel
 //! math or breaking serial-vs-parallel byte identity.
 
+use std::cell::Cell;
 use std::sync::{Condvar, Mutex, OnceLock};
+
+thread_local! {
+    /// Number of active [`BudgetPermit`] guards held by the current thread.
+    /// Nested acquisitions (`depth > 0`) still account their bytes in `used`,
+    /// but never block — preventing nested-permit deadlocks across workers.
+    static HELD_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
 
 /// Allocations smaller than this threshold bypass the global budget lock.
 pub const LARGE_ALLOC_THRESHOLD: usize = 4 * 1024 * 1024;
@@ -40,8 +48,9 @@ impl MemoryBudget {
     /// Acquire a permit for `bytes`.
     ///
     /// Requests below [`LARGE_ALLOC_THRESHOLD`] return immediately with zero
-    /// synchronization. When `used == 0`, even a request larger than `limit` is
-    /// admitted so at least one worker always makes forward progress.
+    /// synchronization. When `used == 0`, or when the current thread already
+    /// holds an outer permit (`depth > 0`), the request is admitted without
+    /// blocking so forward progress is always guaranteed (zero deadlock).
     pub fn acquire(&self, bytes: usize) -> BudgetPermit<'_> {
         if bytes < LARGE_ALLOC_THRESHOLD {
             return BudgetPermit {
@@ -49,11 +58,13 @@ impl MemoryBudget {
                 bytes: 0,
             };
         }
+        let depth = HELD_DEPTH.with(|d| d.get());
         let mut used = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while *used > 0 && used.saturating_add(bytes) > self.limit {
+        while depth == 0 && *used > 0 && used.saturating_add(bytes) > self.limit {
             used = self.cvar.wait(used).unwrap_or_else(|e| e.into_inner());
         }
         *used = used.saturating_add(bytes);
+        HELD_DEPTH.with(|d| d.set(depth + 1));
         BudgetPermit {
             budget: Some(self),
             bytes,
@@ -79,6 +90,7 @@ pub struct BudgetPermit<'a> {
 impl Drop for BudgetPermit<'_> {
     fn drop(&mut self) {
         if let Some(budget) = self.budget {
+            HELD_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
             budget.release(self.bytes);
         }
     }
@@ -149,6 +161,21 @@ mod tests {
         });
 
         assert!(max_active.load(Ordering::SeqCst) <= 2);
+        assert_eq!(*budget.state.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn nested_acquire_never_deadlocks_above_limit() {
+        let budget = Arc::new(MemoryBudget::new(8 * 1024 * 1024));
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let budget = Arc::clone(&budget);
+                s.spawn(move || {
+                    let _outer = budget.acquire(8 * 1024 * 1024);
+                    let _inner = budget.acquire(8 * 1024 * 1024);
+                });
+            }
+        });
         assert_eq!(*budget.state.lock().unwrap(), 0);
     }
 }

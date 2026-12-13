@@ -2000,7 +2000,7 @@ pub struct SkiaDevice<'a> {
     #[cfg(feature = "debug-logging")]
     colors_seen: std::collections::HashMap<String, usize>,
     /// Saved pixel data stack during offscreen rendering (for nested soft masks).
-    offscreen_stack: Vec<Vec<u8>>,
+    offscreen_stack: Vec<(Vec<u8>, pdf_x_core::rendering::budget::BudgetPermit<'static>)>,
     /// Recycled all-zero full-canvas masks, cleared only within their dirty
     /// `MaskBounds` on return so repeated `q <clip> ... Q` pairs avoid
     /// multi-megabyte allocations and full-canvas zeroing.

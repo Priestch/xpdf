@@ -20,6 +20,8 @@ impl<'a> SkiaDevice<'a> {
 
         // Convert image data to RGBA format if needed
         let pixel_count = (image.width * image.height) as usize;
+        let _image_budget_permit =
+            pdf_x_core::rendering::budget::acquire(pixel_count.saturating_mul(4));
 
         // Image mask: 1-bpp stencil. The core resolves /Decode into mask_paint_one.
         let (mut data, _has_alpha) = if image.is_mask {
