@@ -3,7 +3,11 @@
 use super::*;
 
 impl<'a> SkiaDevice<'a> {
-    pub(super) fn draw_image(&mut self, image: ImageData, _transform: &[f64; 6]) -> PDFResult<()> {
+    pub(super) fn draw_image(
+        &mut self,
+        mut image: ImageData,
+        _transform: &[f64; 6],
+    ) -> PDFResult<()> {
         // Empty clip: nothing to paint.
         if self.is_clip_empty() {
             return Ok(());
@@ -87,26 +91,34 @@ impl<'a> SkiaDevice<'a> {
                 // RGB to RGBA conversion (8 bpc, 3 channels per pixel)
                 // CMYK images are converted to RGB by the core before reaching the device.
                 (8, data_len) if data_len >= pixel_count * 3 => {
-                    let mut rgba = Vec::with_capacity(pixel_count * 4);
-                    for chunk in image.data.chunks(3).take(pixel_count) {
-                        if chunk.len() == 3 {
-                            rgba.push(chunk[0]); // R
-                            rgba.push(chunk[1]); // G
-                            rgba.push(chunk[2]); // B
-                            rgba.push(255); // A (opaque)
-                        }
+                    let mut rgba = vec![0u8; pixel_count * 4];
+                    for (src, dst) in image
+                        .data
+                        .chunks_exact(3)
+                        .take(pixel_count)
+                        .zip(rgba.chunks_exact_mut(4))
+                    {
+                        dst[0] = src[0];
+                        dst[1] = src[1];
+                        dst[2] = src[2];
+                        dst[3] = 255;
                     }
                     (rgba, true)
                 }
 
                 // Grayscale to RGBA conversion (8 bpc, 1 channel per pixel)
                 (8, data_len) if data_len >= pixel_count => {
-                    let mut rgba = Vec::with_capacity(pixel_count * 4);
-                    for &gray in image.data.iter().take(pixel_count) {
-                        rgba.push(gray); // R = gray
-                        rgba.push(gray); // G = gray
-                        rgba.push(gray); // B = gray
-                        rgba.push(255); // A (opaque)
+                    let mut rgba = vec![0u8; pixel_count * 4];
+                    for (&gray, dst) in image
+                        .data
+                        .iter()
+                        .take(pixel_count)
+                        .zip(rgba.chunks_exact_mut(4))
+                    {
+                        dst[0] = gray;
+                        dst[1] = gray;
+                        dst[2] = gray;
+                        dst[3] = 255;
                     }
                     (rgba, true)
                 }
@@ -153,6 +165,9 @@ impl<'a> SkiaDevice<'a> {
                 }
             }
         }; // end match + else
+
+        // Free raw decoded image bytes before resize/blending allocates new buffers.
+        drop(std::mem::take(&mut image.data));
 
         let logical_width = image.width;
         let logical_height = image.height;

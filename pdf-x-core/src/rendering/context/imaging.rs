@@ -16,6 +16,51 @@ pub(super) struct JpxDecodeOptions {
 }
 
 #[cfg(feature = "advanced-image-formats")]
+const LARGE_JPX_MIN_PIXELS: u64 = 2_000_000;
+#[cfg(feature = "advanced-image-formats")]
+const MAX_CONCURRENT_LARGE_JPX: usize = 2;
+
+#[cfg(feature = "advanced-image-formats")]
+struct LargeJpxPermit {
+    acquired: bool,
+}
+
+#[cfg(feature = "advanced-image-formats")]
+impl LargeJpxPermit {
+    fn acquire(width: u32, height: u32) -> Self {
+        if (width as u64).saturating_mul(height as u64) < LARGE_JPX_MIN_PIXELS {
+            return Self { acquired: false };
+        }
+        let (lock, cvar) = large_jpx_semaphore();
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= MAX_CONCURRENT_LARGE_JPX {
+            active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        Self { acquired: true }
+    }
+}
+
+#[cfg(feature = "advanced-image-formats")]
+impl Drop for LargeJpxPermit {
+    fn drop(&mut self) {
+        if self.acquired {
+            let (lock, cvar) = large_jpx_semaphore();
+            let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *active = active.saturating_sub(1);
+            cvar.notify_one();
+        }
+    }
+}
+
+#[cfg(feature = "advanced-image-formats")]
+fn large_jpx_semaphore() -> &'static (std::sync::Mutex<usize>, std::sync::Condvar) {
+    static SEM: std::sync::OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> =
+        std::sync::OnceLock::new();
+    SEM.get_or_init(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()))
+}
+
+#[cfg(feature = "advanced-image-formats")]
 pub(super) fn decode_jpx(
     data: &[u8],
     options: JpxDecodeOptions,
@@ -42,7 +87,10 @@ pub(super) fn decode_jpx(
     if let Some(pdf_components) = options.pdf_components {
         let bpc = image.original_bit_depth();
         let has_alpha = image.has_alpha();
-        let decoded = image.decode().ok()?;
+        let decoded = {
+            let _permit = LargeJpxPermit::acquire(width, height);
+            image.decode().ok()?
+        };
 
         // Component-count mismatch: pdf.js passes the PDF color space's
         // component count into the decoder (openjpeg then decodes only the
@@ -90,7 +138,10 @@ pub(super) fn decode_jpx(
     );
     let total_bytes = image.total_bytes().try_into().ok()?;
     let mut decoded = vec![0; total_bytes];
-    image.read_image(&mut decoded).ok()?;
+    {
+        let _permit = LargeJpxPermit::acquire(width, height);
+        image.read_image(&mut decoded).ok()?;
+    }
 
     Some((decoded, width, height, 8, has_alpha))
 }
