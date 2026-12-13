@@ -15,49 +15,16 @@ pub(super) struct JpxDecodeOptions {
     pub(super) smask_in_data: bool,
 }
 
+/// Estimated bytes per pixel for a full-resolution JPX decode working set
+/// (wavelet i32 subbands + intermediate sample buffers + output RGB/RGBA).
 #[cfg(feature = "advanced-image-formats")]
-const LARGE_JPX_MIN_PIXELS: u64 = 2_000_000;
-#[cfg(feature = "advanced-image-formats")]
-const MAX_CONCURRENT_LARGE_JPX: usize = 2;
+const JPX_WORKING_BYTES_PER_PIXEL: usize = 24;
 
 #[cfg(feature = "advanced-image-formats")]
-struct LargeJpxPermit {
-    acquired: bool,
-}
-
-#[cfg(feature = "advanced-image-formats")]
-impl LargeJpxPermit {
-    fn acquire(width: u32, height: u32) -> Self {
-        if (width as u64).saturating_mul(height as u64) < LARGE_JPX_MIN_PIXELS {
-            return Self { acquired: false };
-        }
-        let (lock, cvar) = large_jpx_semaphore();
-        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while *active >= MAX_CONCURRENT_LARGE_JPX {
-            active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
-        }
-        *active += 1;
-        Self { acquired: true }
-    }
-}
-
-#[cfg(feature = "advanced-image-formats")]
-impl Drop for LargeJpxPermit {
-    fn drop(&mut self) {
-        if self.acquired {
-            let (lock, cvar) = large_jpx_semaphore();
-            let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *active = active.saturating_sub(1);
-            cvar.notify_one();
-        }
-    }
-}
-
-#[cfg(feature = "advanced-image-formats")]
-fn large_jpx_semaphore() -> &'static (std::sync::Mutex<usize>, std::sync::Condvar) {
-    static SEM: std::sync::OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> =
-        std::sync::OnceLock::new();
-    SEM.get_or_init(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()))
+fn jpx_estimated_bytes(width: u32, height: u32) -> usize {
+    (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(JPX_WORKING_BYTES_PER_PIXEL)
 }
 
 #[cfg(feature = "advanced-image-formats")]
@@ -88,7 +55,7 @@ pub(super) fn decode_jpx(
         let bpc = image.original_bit_depth();
         let has_alpha = image.has_alpha();
         let decoded = {
-            let _permit = LargeJpxPermit::acquire(width, height);
+            let _permit = crate::rendering::budget::acquire(jpx_estimated_bytes(width, height));
             image.decode().ok()?
         };
 
@@ -139,7 +106,7 @@ pub(super) fn decode_jpx(
     let total_bytes = image.total_bytes().try_into().ok()?;
     let mut decoded = vec![0; total_bytes];
     {
-        let _permit = LargeJpxPermit::acquire(width, height);
+        let _permit = crate::rendering::budget::acquire(jpx_estimated_bytes(width, height));
         image.read_image(&mut decoded).ok()?;
     }
 

@@ -23,13 +23,31 @@ fn main() {
         process::exit(1);
     }
 
-    // Read original bytes up-front for incremental save.
-    let original_bytes = match std::fs::read(&args.path) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("Error reading file: {e}");
-            process::exit(1);
+    // Only edit/save commands need the original file bytes for incremental update.
+    let needs_original_bytes = args.output_path.is_some()
+        || matches!(
+            args.command,
+            args::Command::Save
+                | args::Command::RotatePage { .. }
+                | args::Command::SetInfo { .. }
+                | args::Command::DeletePage { .. }
+                | args::Command::MovePage { .. }
+                | args::Command::ReplaceText { .. }
+                | args::Command::AddAnnotation { .. }
+                | args::Command::DeleteAnnotation { .. }
+                | args::Command::EditAnnotation { .. }
+                | args::Command::SetField { .. }
+        );
+    let original_bytes = if needs_original_bytes {
+        match std::fs::read(&args.path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("Error reading file: {e}");
+                process::exit(1);
+            }
         }
+    } else {
+        Vec::new()
     };
 
     // Progressive/chunked load: 64KB fetch windows driven by the source shell.
@@ -41,7 +59,11 @@ fn main() {
         }
     };
 
-    let file_size = Some(original_bytes.len() as u64);
+    let file_size = if needs_original_bytes {
+        Some(original_bytes.len() as u64)
+    } else {
+        std::fs::metadata(&args.path).ok().map(|m| m.len())
+    };
 
     let mut ctx = Ctx {
         doc: &mut doc,

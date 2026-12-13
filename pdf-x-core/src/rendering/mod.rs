@@ -7,6 +7,7 @@
 //! - Path construction and rendering
 //! - Text rendering support
 
+pub mod budget;
 pub mod context;
 pub mod device;
 pub mod graphics_state;
