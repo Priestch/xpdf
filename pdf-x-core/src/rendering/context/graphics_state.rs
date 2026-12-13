@@ -484,30 +484,36 @@ impl<'a, D: Device> RenderingContext<'a, D> {
             _ => return Ok(()),
         };
 
-        let resources = match self.resources.as_ref() {
-            Some(PDFObject::Dictionary(d)) => d.clone(),
-            _ => return Ok(()),
+        let Some(resolver) = self.resolver.take() else {
+            return Ok(());
         };
 
-        let shading_resources = match resources.get("Shading").cloned() {
-            Some(s) => s,
-            None => return Ok(()),
-        };
+        let shading_obj = (|| -> Option<Arc<PDFObject>> {
+            let resources = self.resources.as_ref()?;
+            let resources_dict = resolver.resolve_if_ref(resources).ok()?;
+            let PDFObject::Dictionary(resources_dict) = &*resources_dict else {
+                return None;
+            };
+            let shading_resources = resources_dict.get("Shading")?;
+            let shading_dict_obj = resolver.resolve_if_ref(shading_resources).ok()?;
+            let PDFObject::Dictionary(shading_dict) = &*shading_dict_obj else {
+                return None;
+            };
+            let shading_ref = shading_dict.get(shading_name)?;
+            resolver.resolve_if_ref(shading_ref).ok()
+        })();
 
-        let shading_ref = match resolve_object_clone(shading_resources, &mut self.resolver) {
-            Some(PDFObject::Dictionary(d)) => d.get(shading_name).cloned(),
-            Some(other) => Some(other),
-            None => None,
+        let shading_obj = match shading_obj {
+            Some(s) => {
+                self.resolver = Some(resolver);
+                s
+            }
+            None => {
+                self.resolver = Some(resolver);
+                return Ok(());
+            }
         };
-
-        let shading_ref = match shading_ref {
-            Some(s) => s,
-            None => return Ok(()),
-        };
-
-        let shading_obj =
-            resolve_object_clone(shading_ref, &mut self.resolver).unwrap_or(PDFObject::Null);
-        let (shading_dict, shading_data) = match &shading_obj {
+        let (shading_dict, shading_data) = match &*shading_obj {
             PDFObject::Dictionary(d) => (d, None),
             PDFObject::Stream { dict, data } => (dict, Some(data.as_slice())),
             _ => return Ok(()),

@@ -107,7 +107,7 @@ pub struct RenderingContext<'a, D: Device> {
     in_text_object: bool,
 
     /// Object resolver for fetching resources (delta-aware when a `DocStore` is supplied).
-    resolver: Option<&'a mut dyn PageResolver>,
+    pub(super) resolver: Option<&'a mut dyn PageResolver>,
 
     /// Active resources dictionary (for looking up XObjects, fonts, etc.).
     ///
@@ -435,7 +435,7 @@ pub(super) fn parse_type5_lattice_mesh(
     data: &[u8],
     has_function: bool,
 ) -> Option<Vec<crate::rendering::shading::ShadingTriangle>> {
-    use super::shading::{ShadingTriangle, ShadingVertex};
+    use super::shading::{ShadingComponents, ShadingTriangle, ShadingVertex};
 
     let bits_per_coordinate = dict.get("BitsPerCoordinate").and_then(|v| v.as_number())? as usize;
     let bits_per_component = dict.get("BitsPerComponent").and_then(|v| v.as_number())? as usize;
@@ -490,7 +490,7 @@ pub(super) fn parse_type5_lattice_mesh(
             y_min,
             y_max,
         );
-        let mut components = Vec::with_capacity(component_count);
+        let mut components = ShadingComponents::with_capacity(component_count);
         for i in 0..component_count {
             let d0 = component_decode[i * 2];
             let d1 = component_decode[i * 2 + 1];
@@ -555,7 +555,7 @@ pub(super) fn parse_type4_triangle_mesh(
     data: &[u8],
     has_function: bool,
 ) -> Option<Vec<crate::rendering::shading::ShadingTriangle>> {
-    use super::shading::{ShadingTriangle, ShadingVertex};
+    use super::shading::{ShadingComponents, ShadingTriangle, ShadingVertex};
 
     let bits_per_coordinate = dict.get("BitsPerCoordinate").and_then(|v| v.as_number())? as usize;
     let bits_per_component = dict.get("BitsPerComponent").and_then(|v| v.as_number())? as usize;
@@ -620,7 +620,7 @@ pub(super) fn parse_type4_triangle_mesh(
             y_min,
             y_max,
         );
-        let mut components = Vec::with_capacity(component_count);
+        let mut components = ShadingComponents::with_capacity(component_count);
         for i in 0..component_count {
             let d0 = component_decode[i * 2];
             let d1 = component_decode[i * 2 + 1];
@@ -721,7 +721,7 @@ pub(super) fn read_type4_vertex(
         y_min,
         y_max,
     );
-    let mut components = Vec::with_capacity(component_count);
+    let mut components = crate::rendering::shading::ShadingComponents::new();
     for i in 0..component_count {
         components.push(interpolate_number(
             reader.read(bits_per_component)? as f64,
@@ -959,41 +959,33 @@ pub(super) fn generate_patch_triangles<M, C>(
     M: Fn(f64, f64) -> PatchPoint,
     C: Fn(f64, f64) -> Vec<f64>,
 {
-    use super::shading::{ShadingTriangle, ShadingVertex};
+    use super::shading::{ShadingComponents, ShadingTriangle, ShadingVertex};
     const GRID_SIZE: usize = 20;
+
+    // Precompute the full GRID_SIZE × GRID_SIZE vertex grid once: the old
+    // per-cell formulation evaluated each interior grid point up to four
+    // times via map_coordinate/interpolate_color. The (i, j) → (u, v)
+    // mapping and all math are unchanged, so output is byte-identical.
+    let mut grid: Vec<ShadingVertex> = Vec::with_capacity(GRID_SIZE * GRID_SIZE);
+    for j in 0..GRID_SIZE {
+        for i in 0..GRID_SIZE {
+            let u = i as f64 / 19.0;
+            let v = j as f64 / 19.0;
+            let p = map_coordinate(u, v);
+            grid.push(ShadingVertex {
+                x: p.x,
+                y: p.y,
+                components: ShadingComponents::from_vec(interpolate_color(u, v)),
+            });
+        }
+    }
 
     for i in 0..(GRID_SIZE - 1) {
         for j in 0..(GRID_SIZE - 1) {
-            let u0 = i as f64 / (GRID_SIZE - 1) as f64;
-            let u1 = (i + 1) as f64 / (GRID_SIZE - 1) as f64;
-            let v0 = j as f64 / (GRID_SIZE - 1) as f64;
-            let v1 = (j + 1) as f64 / (GRID_SIZE - 1) as f64;
-
-            let p00 = map_coordinate(u0, v0);
-            let p10 = map_coordinate(u1, v0);
-            let p01 = map_coordinate(u0, v1);
-            let p11 = map_coordinate(u1, v1);
-
-            let v00 = ShadingVertex {
-                x: p00.x,
-                y: p00.y,
-                components: interpolate_color(u0, v0),
-            };
-            let v10 = ShadingVertex {
-                x: p10.x,
-                y: p10.y,
-                components: interpolate_color(u1, v0),
-            };
-            let v01 = ShadingVertex {
-                x: p01.x,
-                y: p01.y,
-                components: interpolate_color(u0, v1),
-            };
-            let v11 = ShadingVertex {
-                x: p11.x,
-                y: p11.y,
-                components: interpolate_color(u1, v1),
-            };
+            let v00 = grid[j * GRID_SIZE + i].clone();
+            let v10 = grid[j * GRID_SIZE + (i + 1)].clone();
+            let v01 = grid[(j + 1) * GRID_SIZE + i].clone();
+            let v11 = grid[(j + 1) * GRID_SIZE + (i + 1)].clone();
 
             triangles.push(ShadingTriangle {
                 p0: v00.clone(),

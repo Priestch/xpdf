@@ -290,41 +290,39 @@ impl<'a, D: Device> RenderingContext<'a, D> {
             _ => return Ok(()),
         };
 
-        let resources = match self.resources.clone() {
-            Some(r) => r,
-            None => return Ok(()),
+        let Some(resolver) = self.resolver.take() else {
+            return Ok(());
         };
 
-        let pattern_obj = {
-            let resolved = resolve_object_clone(resources, &mut self.resolver);
-            match resolved {
-                Some(PDFObject::Dictionary(d)) => d.get("Pattern").cloned(),
-                _ => None,
+        let resolved_pattern = (|| -> Option<Arc<PDFObject>> {
+            let resources = self.resources.as_ref()?;
+            let resources_dict = resolver.resolve_if_ref(resources).ok()?;
+            let PDFObject::Dictionary(resources_dict) = &*resources_dict else {
+                return None;
+            };
+            let pattern_obj = resources_dict.get("Pattern")?;
+            let pattern_dict = resolver.resolve_if_ref(pattern_obj).ok()?;
+            let PDFObject::Dictionary(pattern_dict) = &*pattern_dict else {
+                return None;
+            };
+            let pattern_entry = pattern_dict.get(&pattern_name)?;
+            resolver.resolve_if_ref(pattern_entry).ok()
+        })();
+
+        let resolved_pattern = match resolved_pattern {
+            Some(p) => p,
+            None => {
+                self.resolver = Some(resolver);
+                return Ok(());
             }
         };
-
-        let pattern_ref = match pattern_obj {
-            Some(p) => p,
-            None => return Ok(()),
-        };
-
-        let pattern_dict = resolve_object_clone(pattern_ref, &mut self.resolver);
-        let pattern_entry = match pattern_dict {
-            Some(PDFObject::Dictionary(d)) => d.get(&pattern_name).cloned(),
-            _ => None,
-        };
-
-        let pattern_entry = match pattern_entry {
-            Some(p) => p,
-            None => return Ok(()),
-        };
-
-        let resolved_pattern =
-            resolve_object_clone(pattern_entry, &mut self.resolver).unwrap_or(PDFObject::Null);
-        let pattern_dict = match &resolved_pattern {
+        let pattern_dict = match &*resolved_pattern {
             PDFObject::Dictionary(d) => d,
             PDFObject::Stream { dict, .. } => dict,
-            _ => return Ok(()),
+            _ => {
+                self.resolver = Some(resolver);
+                return Ok(());
+            }
         };
 
         let pattern_type = pattern_dict
@@ -334,13 +332,16 @@ impl<'a, D: Device> RenderingContext<'a, D> {
 
         if pattern_type == 1 {
             self.pending_fill_shading = None;
+            self.resolver = Some(resolver);
             return self.set_tiling_pattern_fill(pattern_dict, &resolved_pattern, args);
         }
 
         if pattern_type != 2 {
+            self.resolver = Some(resolver);
             return Ok(());
         }
 
+        self.resolver = Some(resolver);
         if let Some(shading) = self.build_type2_pattern_shading(pattern_dict) {
             self.pending_fill_tiling = None;
             self.pending_fill_shading = Some(shading);
@@ -359,22 +360,28 @@ impl<'a, D: Device> RenderingContext<'a, D> {
             Some(PDFObject::Name(n)) => n.clone(),
             _ => return None,
         };
-        let resources = self.resources.clone()?;
-        let pattern_res = {
-            let resolved = resolve_object_clone(resources, &mut self.resolver)?;
-            match resolved {
-                PDFObject::Dictionary(d) => d.get("Pattern").cloned()?,
-                _ => return None,
-            }
+        let Some(resolver) = self.resolver.take() else {
+            return None;
         };
-        let pattern_dict = resolve_object_clone(pattern_res, &mut self.resolver)?;
-        let pattern_entry = match pattern_dict {
-            PDFObject::Dictionary(d) => d.get(&pattern_name).cloned()?,
-            _ => return None,
-        };
-        let resolved_pattern =
-            resolve_object_clone(pattern_entry, &mut self.resolver).unwrap_or(PDFObject::Null);
-        let pattern_dict = match &resolved_pattern {
+
+        let resolved_pattern = (|| -> Option<Arc<PDFObject>> {
+            let resources = self.resources.as_ref()?;
+            let resources_dict = resolver.resolve_if_ref(resources).ok()?;
+            let PDFObject::Dictionary(resources_dict) = &*resources_dict else {
+                return None;
+            };
+            let pattern_res = resources_dict.get("Pattern")?;
+            let pattern_dict = resolver.resolve_if_ref(pattern_res).ok()?;
+            let PDFObject::Dictionary(pattern_dict) = &*pattern_dict else {
+                return None;
+            };
+            let pattern_entry = pattern_dict.get(&pattern_name)?;
+            resolver.resolve_if_ref(pattern_entry).ok()
+        })();
+        self.resolver = Some(resolver);
+
+        let resolved_pattern = resolved_pattern?;
+        let pattern_dict = match &*resolved_pattern {
             PDFObject::Dictionary(d) => d,
             PDFObject::Stream { dict, .. } => dict,
             _ => return None,
@@ -392,10 +399,15 @@ impl<'a, D: Device> RenderingContext<'a, D> {
         &mut self,
         pattern_dict: &HashMap<String, PDFObject>,
     ) -> Option<crate::rendering::shading::Shading> {
-        let shading_ref = pattern_dict.get("Shading").cloned()?;
-        let shading_obj =
-            resolve_object_clone(shading_ref, &mut self.resolver).unwrap_or(PDFObject::Null);
-        let (shading_dict, shading_data) = match &shading_obj {
+        let shading_ref = pattern_dict.get("Shading")?;
+        let shading_obj = {
+            let resolver = self.resolver.as_mut()?;
+            resolver
+                .resolve_if_ref(shading_ref)
+                .ok()
+                .unwrap_or_else(|| Arc::new(PDFObject::Null))
+        };
+        let (shading_dict, shading_data) = match &*shading_obj {
             PDFObject::Dictionary(d) => (d, None),
             PDFObject::Stream { dict, data } => (dict, Some(data.as_slice())),
             _ => return None,
@@ -466,18 +478,26 @@ impl<'a, D: Device> RenderingContext<'a, D> {
             .or_else(|| Some(PDFObject::Name(name.clone()))))
     }
     pub(super) fn lookup_color_space_resource(&mut self, name: &str) -> Option<PDFObject> {
-        let resources = self.resources.clone()?;
-        let resources = resolve_object_clone(resources, &mut self.resolver)?;
-        let PDFObject::Dictionary(resources_dict) = resources else {
-            return None;
-        };
-        let color_spaces = resources_dict.get("ColorSpace")?.clone();
-        let color_spaces = resolve_object_clone(color_spaces, &mut self.resolver)?;
-        let PDFObject::Dictionary(color_spaces_dict) = color_spaces else {
-            return None;
-        };
-        let color_space = color_spaces_dict.get(name)?.clone();
-        resolve_object_clone(color_space, &mut self.resolver)
+        let resolver = self.resolver.take()?;
+        let result = (|| -> Option<PDFObject> {
+            let resources = self.resources.as_ref()?;
+            let resources_dict = resolver.resolve_if_ref(resources).ok()?;
+            let PDFObject::Dictionary(resources_dict) = &*resources_dict else {
+                return None;
+            };
+            let color_spaces = resources_dict.get("ColorSpace")?;
+            let color_spaces = resolver.resolve_if_ref(color_spaces).ok()?;
+            let PDFObject::Dictionary(color_spaces_dict) = &*color_spaces else {
+                return None;
+            };
+            let color_space = color_spaces_dict.get(name)?;
+            resolver
+                .resolve_if_ref(color_space)
+                .ok()
+                .map(|cs| (*cs).clone())
+        })();
+        self.resolver = Some(resolver);
+        result
     }
     pub(super) fn color_from_current_space(
         &mut self,

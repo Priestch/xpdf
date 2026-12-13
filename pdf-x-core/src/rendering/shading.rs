@@ -155,7 +155,7 @@ pub struct ShadingTriangle {
 pub struct ShadingVertex {
     pub x: f64,
     pub y: f64,
-    pub components: Vec<f64>,
+    pub components: ShadingComponents,
 }
 
 impl ShadingTriangle {
@@ -342,6 +342,10 @@ impl PreparedShadingTriangle {
     }
 }
 
+/// Small-buffer component vector used across shading sampling paths to avoid
+/// heap allocation for the common 1-4 component color spaces.
+pub type ShadingComponents = smallvec::SmallVec<[f64; 4]>;
+
 /// A 1-in -> N-out function used by shadings.
 #[derive(Debug, Clone)]
 pub enum ShadingFunction {
@@ -378,8 +382,14 @@ impl ShadingFunction {
         self.eval_inputs(&[t])
     }
 
-    /// Evaluate the function with arbitrary input arity.
-    pub fn eval_inputs(&self, inputs: &[f64]) -> Vec<f64> {
+    /// Evaluate the function at parameter `t` into a reusable buffer.
+    pub fn eval_into(&self, t: f64, out: &mut ShadingComponents) {
+        self.eval_inputs_into(&[t], out);
+    }
+
+    /// Evaluate the function with arbitrary input arity into a reusable buffer.
+    pub fn eval_inputs_into(&self, inputs: &[f64], out: &mut ShadingComponents) {
+        out.clear();
         match self {
             ShadingFunction::Exponential { c0, c1, n } => {
                 let t = inputs.first().copied().unwrap_or(0.0).clamp(0.0, 1.0);
@@ -388,10 +398,9 @@ impl ShadingFunction {
                 } else {
                     t.powf(*n)
                 };
-                c0.iter()
-                    .zip(c1.iter())
-                    .map(|(a, b)| a + s * (b - a))
-                    .collect()
+                for (a, b) in c0.iter().zip(c1.iter()) {
+                    out.push(a + s * (b - a));
+                }
             }
             ShadingFunction::Stitching {
                 functions,
@@ -424,7 +433,7 @@ impl ShadingFunction {
                 let e0 = encode.get(idx * 2).copied().unwrap_or(0.0);
                 let e1 = encode.get(idx * 2 + 1).copied().unwrap_or(1.0);
                 let sub_t = e0 + t2 * (e1 - e0);
-                functions[idx].eval(sub_t)
+                functions[idx].eval_into(sub_t, out);
             }
             ShadingFunction::PostScript {
                 program,
@@ -436,7 +445,7 @@ impl ShadingFunction {
                 let clamped_inputs = clamp_function_values(inputs, domain);
                 let mut output = eval_postscript(program, &clamped_inputs, num_out);
                 clamp_function_values_in_place(&mut output, range);
-                output
+                out.extend(output);
             }
             ShadingFunction::Sampled {
                 domain,
@@ -446,12 +455,28 @@ impl ShadingFunction {
                 decode,
                 samples,
                 ..
-            } => eval_sampled_function(inputs, domain, range, size, encode, decode, samples),
+            } => eval_sampled_function_into(
+                inputs,
+                domain,
+                range,
+                size,
+                encode,
+                decode,
+                samples,
+                out,
+            ),
         }
+    }
+
+    /// Evaluate the function with arbitrary input arity.
+    pub fn eval_inputs(&self, inputs: &[f64]) -> Vec<f64> {
+        let mut out = ShadingComponents::new();
+        self.eval_inputs_into(inputs, &mut out);
+        out.to_vec()
     }
 }
 
-fn eval_sampled_function(
+fn eval_sampled_function_into(
     inputs: &[f64],
     domain: &[f64],
     range: &[f64],
@@ -459,7 +484,8 @@ fn eval_sampled_function(
     encode: &[f64],
     decode: &[f64],
     samples: &[f64],
-) -> Vec<f64> {
+    out: &mut ShadingComponents,
+) {
     let input_size = domain.len() / 2;
     let output_size = range.len() / 2;
     if input_size == 0
@@ -470,14 +496,74 @@ fn eval_sampled_function(
         || samples.is_empty()
         || input_size >= usize::BITS as usize
     {
-        return vec![0.0; output_size.max(1)];
+        out.extend(std::iter::repeat(0.0).take(output_size.max(1)));
+        return;
+    }
+
+    // Zero-alloc 1D fast path: the two hypercube vertices reduce to a single
+    // sample0 * n0 + sample1 * n1 interpolation per component.
+    if input_size == 1 {
+        let d0 = domain[0];
+        let d1 = domain[1];
+        let input = inputs
+            .first()
+            .copied()
+            .unwrap_or(d0)
+            .clamp(d0.min(d1), d0.max(d1));
+        let encoded = interpolate(input, d0, d1, encode[0], encode[1]);
+        let size_i = size[0].max(1);
+        let encoded = encoded.clamp(0.0, size_i as f64 - 1.0);
+        let e0 = if encoded < size_i as f64 - 1.0 {
+            encoded.floor()
+        } else {
+            (encoded - 1.0).max(0.0)
+        };
+        let n0 = e0 + 1.0 - encoded;
+        let n1 = encoded - e0;
+        let offset0 = e0 as usize * output_size;
+        let offset1 = offset0 + output_size;
+        for component in 0..output_size {
+            let sample0 = samples.get(offset0 + component).copied().unwrap_or(0.0);
+            let sample1 = samples.get(offset1 + component).copied().unwrap_or(0.0);
+            let value = sample0 * n0 + sample1 * n1;
+            let decoded = interpolate(
+                value,
+                0.0,
+                1.0,
+                decode[component * 2],
+                decode[component * 2 + 1],
+            );
+            out.push(decoded.clamp(
+                range[component * 2].min(range[component * 2 + 1]),
+                range[component * 2].max(range[component * 2 + 1]),
+            ));
+        }
+        return;
     }
 
     // Matches pdf.js `constructSampled`: build all hypercube vertices, weight
     // them by linear interpolation factors, then Decode and Range-clamp.
+    // For the common 2-4 input arities, the hypercube fits in stack arrays;
+    // larger arities fall back to the heap.
     let cube_vertices = 1usize << input_size;
-    let mut cube_weights = vec![1.0; cube_vertices];
-    let mut cube_offsets = vec![0usize; cube_vertices];
+    let mut stack_weights = [1.0f64; 16];
+    let mut stack_offsets = [0usize; 16];
+    let mut heap_weights = Vec::new();
+    let mut heap_offsets = Vec::new();
+    if input_size > 4 {
+        heap_weights.resize(cube_vertices, 1.0);
+        heap_offsets.resize(cube_vertices, 0);
+    }
+    let cube_weights: &mut [f64] = if input_size <= 4 {
+        &mut stack_weights[..cube_vertices]
+    } else {
+        &mut heap_weights
+    };
+    let cube_offsets: &mut [usize] = if input_size <= 4 {
+        &mut stack_offsets[..cube_vertices]
+    } else {
+        &mut heap_offsets
+    };
     let mut stride = output_size;
     let mut bit = 1usize;
 
@@ -517,30 +603,28 @@ fn eval_sampled_function(
         bit <<= 1;
     }
 
-    (0..output_size)
-        .map(|component| {
-            let mut value = 0.0;
-            for vertex in 0..cube_vertices {
-                value += samples
-                    .get(cube_offsets[vertex] + component)
-                    .copied()
-                    .unwrap_or(0.0)
-                    * cube_weights[vertex];
-            }
+    for component in 0..output_size {
+        let mut value = 0.0;
+        for vertex in 0..cube_vertices {
+            value += samples
+                .get(cube_offsets[vertex] + component)
+                .copied()
+                .unwrap_or(0.0)
+                * cube_weights[vertex];
+        }
 
-            let decoded = interpolate(
-                value,
-                0.0,
-                1.0,
-                decode[component * 2],
-                decode[component * 2 + 1],
-            );
-            decoded.clamp(
-                range[component * 2].min(range[component * 2 + 1]),
-                range[component * 2].max(range[component * 2 + 1]),
-            )
-        })
-        .collect()
+        let decoded = interpolate(
+            value,
+            0.0,
+            1.0,
+            decode[component * 2],
+            decode[component * 2 + 1],
+        );
+        out.push(decoded.clamp(
+            range[component * 2].min(range[component * 2 + 1]),
+            range[component * 2].max(range[component * 2 + 1]),
+        ));
+    }
 }
 
 fn interpolate(x: f64, xmin: f64, xmax: f64, ymin: f64, ymax: f64) -> f64 {
@@ -1083,7 +1167,8 @@ impl Shading {
             ShadingKind::TriangleMesh { .. } => unreachable!(),
         };
 
-        let components = function.eval(t);
+        let mut components = ShadingComponents::new();
+        function.eval_into(t, &mut components);
         Some(self.color_space.to_rgba(&components))
     }
 
@@ -1245,7 +1330,7 @@ fn decode_l(l: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ShadingFunction, ShadingTriangle, ShadingVertex, calrgb_to_rgb};
+    use super::{ShadingFunction, ShadingTriangle, ShadingVertex, ShadingComponents, calrgb_to_rgb};
 
     fn reflected_gray_function() -> ShadingFunction {
         ShadingFunction::PostScript {
@@ -1357,17 +1442,17 @@ dup dup 0 gt exch 1 le and {
             p0: ShadingVertex {
                 x: 0.0,
                 y: 0.0,
-                components: vec![1.0, 0.0, 0.0],
+                components: ShadingComponents::from_slice(&[1.0, 0.0, 0.0]),
             },
             p1: ShadingVertex {
                 x: 10.0,
                 y: 0.0,
-                components: vec![0.0, 1.0, 0.0],
+                components: ShadingComponents::from_slice(&[0.0, 1.0, 0.0]),
             },
             p2: ShadingVertex {
                 x: 0.0,
                 y: 10.0,
-                components: vec![0.0, 0.0, 1.0],
+                components: ShadingComponents::from_slice(&[0.0, 0.0, 1.0]),
             },
         };
         let prep = normal
@@ -1394,17 +1479,17 @@ dup dup 0 gt exch 1 le and {
             p0: ShadingVertex {
                 x: 1.0,
                 y: 1.0,
-                components: vec![0.5],
+                components: ShadingComponents::from_slice(&[0.5]),
             },
             p1: ShadingVertex {
                 x: 5.0,
                 y: 5.0,
-                components: vec![0.5],
+                components: ShadingComponents::from_slice(&[0.5]),
             },
             p2: ShadingVertex {
                 x: 9.0,
                 y: 9.0,
-                components: vec![0.5],
+                components: ShadingComponents::from_slice(&[0.5]),
             },
         };
         assert!(
@@ -1422,17 +1507,17 @@ dup dup 0 gt exch 1 le and {
             p0: ShadingVertex {
                 x: 0.0,
                 y: 0.0,
-                components: vec![1.0],
+                components: ShadingComponents::from_slice(&[1.0]),
             },
             p1: ShadingVertex {
                 x: 100.0,
                 y: 0.0,
-                components: vec![0.5],
+                components: ShadingComponents::from_slice(&[0.5]),
             },
             p2: ShadingVertex {
                 x: 100.0,
                 y: 1e-5,
-                components: vec![0.0],
+                components: ShadingComponents::from_slice(&[0.0]),
             },
         };
         let sliver_prep = sliver

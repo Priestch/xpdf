@@ -8,6 +8,7 @@ description = "tiny-skia Device backend adapter for pdf-x-core (CPU rasterizatio
 
 [dependencies]
 pdf-x-core = { path = "../pdf-x-core" }
+smallvec = { workspace = true }
 tiny-skia = "0.11"
 rustybuzz = "0.20"
 ttf-parser = "0.25"

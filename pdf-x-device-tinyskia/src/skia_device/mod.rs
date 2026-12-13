@@ -3513,17 +3513,17 @@ mod mask_and_shading_tests {
                         p0: ShadingVertex {
                             x: 2.0,
                             y: 2.0,
-                            components: vec![1.0, 1.0, 0.0],
+                            components: smallvec::smallvec![1.0, 1.0, 0.0],
                         },
                         p1: ShadingVertex {
                             x: 10.0,
                             y: 10.0,
-                            components: vec![1.0, 1.0, 0.0],
+                            components: smallvec::smallvec![1.0, 1.0, 0.0],
                         },
                         p2: ShadingVertex {
                             x: 18.0,
                             y: 18.0,
-                            components: vec![1.0, 1.0, 0.0],
+                            components: smallvec::smallvec![1.0, 1.0, 0.0],
                         },
                     },
                     // Near-parallel sliver triangle (unstable)
@@ -3531,17 +3531,17 @@ mod mask_and_shading_tests {
                         p0: ShadingVertex {
                             x: 0.0,
                             y: 5.0,
-                            components: vec![0.0, 1.0, 0.0],
+                            components: smallvec::smallvec![0.0, 1.0, 0.0],
                         },
                         p1: ShadingVertex {
                             x: 40.0,
                             y: 5.0,
-                            components: vec![0.0, 0.5, 0.5],
+                            components: smallvec::smallvec![0.0, 0.5, 0.5],
                         },
                         p2: ShadingVertex {
                             x: 40.0,
                             y: 5.0 + 1e-5,
-                            components: vec![0.0, 0.0, 1.0],
+                            components: smallvec::smallvec![0.0, 0.0, 1.0],
                         },
                     },
                     // Normal triangles (overlapping to verify first-triangle-wins)
@@ -3549,34 +3549,34 @@ mod mask_and_shading_tests {
                         p0: ShadingVertex {
                             x: 5.0,
                             y: 5.0,
-                            components: vec![1.0, 0.0, 0.0],
+                            components: smallvec::smallvec![1.0, 0.0, 0.0],
                         },
                         p1: ShadingVertex {
                             x: 35.0,
                             y: 5.0,
-                            components: vec![0.0, 1.0, 0.0],
+                            components: smallvec::smallvec![0.0, 1.0, 0.0],
                         },
                         p2: ShadingVertex {
                             x: 20.0,
                             y: 35.0,
-                            components: vec![0.0, 0.0, 1.0],
+                            components: smallvec::smallvec![0.0, 0.0, 1.0],
                         },
                     },
                     ShadingTriangle {
                         p0: ShadingVertex {
                             x: 10.0,
                             y: 10.0,
-                            components: vec![0.9, 0.9, 0.9],
+                            components: smallvec::smallvec![0.9, 0.9, 0.9],
                         },
                         p1: ShadingVertex {
                             x: 38.0,
                             y: 10.0,
-                            components: vec![0.9, 0.9, 0.9],
+                            components: smallvec::smallvec![0.9, 0.9, 0.9],
                         },
                         p2: ShadingVertex {
                             x: 25.0,
                             y: 38.0,
-                            components: vec![0.9, 0.9, 0.9],
+                            components: smallvec::smallvec![0.9, 0.9, 0.9],
                         },
                     },
                 ],

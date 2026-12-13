@@ -188,6 +188,7 @@ impl<'a> SkiaDevice<'a> {
         let mesh_h = (active_bounds.y1 - active_bounds.y0 + 1) as usize;
         let mut claimed = vec![false; mesh_w * mesh_h];
         let mut components = Vec::with_capacity(4);
+        let mut mapped = pdf_x_core::rendering::shading::ShadingComponents::new();
         let data = self.pixmap.data_mut();
         let w_usize = w as usize;
 
@@ -288,7 +289,7 @@ impl<'a> SkiaDevice<'a> {
 
                     let rgba = if let Some(function) = function {
                         let t = components.first().copied().unwrap_or(0.0);
-                        let mapped = function.eval(t);
+                        function.eval_into(t, &mut mapped);
                         shading.color_space.to_rgba(&mapped)
                     } else {
                         shading.color_space.to_rgba(&components)
@@ -373,6 +374,15 @@ fn blend_shading_pixel(
     let (r, g, b_val, a_val) = rgba;
     let offset = pixel_idx * 4;
     if offset + 3 >= data.len() {
+        return;
+    }
+    // Opaque fast path: fully opaque source over full-opacity state needs no
+    // blending — the source pixel replaces the destination outright.
+    if a_val == 255 && opacity == 1.0 && mask_alpha == 1.0 {
+        data[offset] = r;
+        data[offset + 1] = g;
+        data[offset + 2] = b_val;
+        data[offset + 3] = 255;
         return;
     }
     // Alpha blend with existing pixel (source-over)
