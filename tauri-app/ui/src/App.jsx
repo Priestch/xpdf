@@ -1,6 +1,5 @@
 import React, { useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
-import { open } from '@tauri-apps/plugin-dialog';
+import { invoke, open } from './web/tauriBridge';
 import OutlineViewer from './components/OutlineViewer';
 import MainPanel from './components/MainPanel';
 import InspectorPanel from './components/InspectorPanel';

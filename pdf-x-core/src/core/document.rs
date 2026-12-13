@@ -78,14 +78,68 @@ pub struct PDFDocument {
     page_cache_revision: u64,
 
     /// LRU cache of resolved pages keyed by page index and delta revision.
-    /// Default capacity: 10 pages (viewer rarely navigates more than ~5 pages back).
-    page_resolved_cache: LruCache<(usize, u64), Arc<super::resolved_page::ResolvedPage>>,
+    /// Bounded by both entry count (10 pages) and retained snapshot bytes (64 MiB).
+    page_resolved_cache: BoundedResolvedPageCache,
 
     /// Device-specific font parse arena (type-erased). The rendering backend (e.g.
     /// tinyskia) stores `HashMap<u32, Arc<StoredFont>>` here, keyed by font object
     /// number, so parsed fonts persist across renders. Core never touches the inner
     /// type — it only holds the box.
     font_cache: Option<Box<dyn std::any::Any + Send + Sync>>,
+}
+
+const MAX_RESOLVED_PAGE_CACHE_ENTRIES: usize = 10;
+const MAX_RESOLVED_PAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+struct CachedResolvedPage {
+    page: Arc<super::resolved_page::ResolvedPage>,
+    bytes: usize,
+}
+
+struct BoundedResolvedPageCache {
+    inner: LruCache<(usize, u64), CachedResolvedPage>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl BoundedResolvedPageCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        let cap = NonZeroUsize::new(max_entries.max(1)).unwrap();
+        Self {
+            inner: LruCache::new(cap),
+            total_bytes: 0,
+            max_entries: max_entries.max(1),
+            max_bytes,
+        }
+    }
+
+    fn get(&mut self, key: &(usize, u64)) -> Option<&Arc<super::resolved_page::ResolvedPage>> {
+        self.inner.get(key).map(|entry| &entry.page)
+    }
+
+    fn put(&mut self, key: (usize, u64), page: Arc<super::resolved_page::ResolvedPage>) {
+        let bytes = page.approx_bytes().max(1);
+        if let Some(prev) = self.inner.pop(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
+        }
+        while self.inner.len() >= self.max_entries
+            || (self.total_bytes.saturating_add(bytes) > self.max_bytes && !self.inner.is_empty())
+        {
+            if let Some((_, evicted)) = self.inner.pop_lru() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+            } else {
+                break;
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        let _ = self.inner.put(key, CachedResolvedPage { page, bytes });
+    }
+
+    fn clear(&mut self) {
+        self.inner.clear();
+        self.total_bytes = 0;
+    }
 }
 
 /// Given a resolved page tree node, return the number of leaf pages in its subtree.
@@ -167,7 +221,10 @@ impl PDFDocument {
             page_ref_cache: FxHashMap::default(),
             page_ref_cache_built: false,
             page_cache_revision: 0,
-            page_resolved_cache: LruCache::new(NonZeroUsize::new(10).unwrap()),
+            page_resolved_cache: BoundedResolvedPageCache::new(
+                MAX_RESOLVED_PAGE_CACHE_ENTRIES,
+                MAX_RESOLVED_PAGE_CACHE_BYTES,
+            ),
             font_cache: None,
         })
     }
@@ -986,6 +1043,28 @@ impl PDFDocument {
         )
     }
 
+    /// Serialize current edits as bytes to append to the backing document source,
+    /// reading only the tail (`startxref`) instead of requiring the full PDF in memory.
+    pub fn incremental_update_from_source(&mut self) -> PDFResult<Vec<u8>> {
+        if self.is_encrypted() {
+            return Err(PDFError::Generic(
+                "Saving edits to encrypted PDFs is not supported".into(),
+            ));
+        }
+        if self.doc_store.delta().change_count() == 0 {
+            return Err(PDFError::Generic("Document has no unsaved edits".into()));
+        }
+        let (orig_len, tail) = self.doc_store.xref_mut().read_tail_bytes(1024)?;
+        let prev = Self::find_startxref(&tail)?;
+        PDFWriter::write_incremental_update_with_trailer(
+            self.doc_store.delta(),
+            orig_len,
+            self.doc_store.delta().next_obj_num(),
+            prev,
+            self.doc_store.xref().trailer(),
+        )
+    }
+
     fn invalidate_edit_caches(&mut self) {
         self.page_cache.clear();
         self.page_ref_cache.clear();
@@ -1002,6 +1081,7 @@ impl PDFDocument {
             self.page_cache.clear();
             self.page_ref_cache.clear();
             self.page_ref_cache_built = false;
+            self.page_resolved_cache.clear();
             self.page_cache_revision = revision;
         }
         revision
@@ -3639,6 +3719,10 @@ startxref
         }
 
         let update = doc.incremental_update(&original).expect("serialize");
+        let source_update = doc
+            .incremental_update_from_source()
+            .expect("source serialize");
+        assert_eq!(source_update, update);
         let mut saved = original;
         saved.extend_from_slice(&update);
         let mut reopened = PDFDocument::open(saved).expect("reopen");

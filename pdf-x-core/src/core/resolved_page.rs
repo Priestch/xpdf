@@ -44,7 +44,7 @@ pub struct ResolvedPage {
     /// Resolved `/Resources` dictionary (`delta → base`). [`PDFObject::Null`] if absent.
     resources: PDFObject,
     /// Decoded content-stream bytes (all content streams concatenated, filters applied).
-    contents: Vec<u8>,
+    contents: Arc<Vec<u8>>,
     /// Pre-resolved snapshot of every object reachable from `/Resources` and from
     /// each annotation's `/AP` appearance graph (fonts, xobjects, appearance streams,
     /// ext-gstate, color spaces, and their sub-objects, recursively). Action/dest
@@ -76,6 +76,22 @@ impl ResolvedPage {
     /// Decoded content-stream bytes.
     pub fn contents(&self) -> &[u8] {
         &self.contents
+    }
+    /// Shared handle to the decoded content-stream bytes for zero-copy streaming.
+    pub fn contents_arc(&self) -> Arc<Vec<u8>> {
+        Arc::clone(&self.contents)
+    }
+    /// Approximate retained heap memory for this resolved page snapshot, in bytes.
+    pub fn approx_bytes(&self) -> usize {
+        let mut total = self.contents.len();
+        total = total.saturating_add(estimate_object_bytes(&self.resources));
+        for obj in self.objects.values() {
+            total = total.saturating_add(estimate_object_bytes(obj));
+        }
+        for annot in &self.annotations {
+            total = total.saturating_add(estimate_object_bytes(annot));
+        }
+        total
     }
     /// Pre-resolved object snapshot (for `SnapshotPageResolver`).
     pub fn objects(&self) -> &std::collections::HashMap<(u32, u32), Arc<PDFObject>> {
@@ -136,7 +152,7 @@ impl DocStore {
             view_box,
             rotation,
             resources: (*resources).clone(),
-            contents,
+            contents: Arc::new(contents),
             objects,
             annotations,
         })
@@ -364,7 +380,7 @@ fn find_refs_bounded(obj: &PDFObject, max_depth: usize) -> PDFResult<Vec<(u32, u
     Ok(refs)
 }
 
-fn estimate_object_bytes(root: &PDFObject) -> usize {
+pub(crate) fn estimate_object_bytes(root: &PDFObject) -> usize {
     let mut total = std::mem::size_of::<PDFObject>();
     let mut stack = vec![root];
     while let Some(object) = stack.pop() {
@@ -704,7 +720,7 @@ mod tests {
             view_box: [0.0, 0.0, 10.0, 10.0],
             rotation: 0,
             resources: PDFObject::Null,
-            contents: Vec::new(),
+            contents: Arc::new(Vec::new()),
             objects: std::collections::HashMap::new(),
             annotations: Vec::new(),
         };

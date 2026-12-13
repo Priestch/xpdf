@@ -1,6 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { invoke } from '@tauri-apps/api/core';
-import { save } from '@tauri-apps/plugin-dialog';
+import { invoke, save } from '../web/tauriBridge';
 
 const MIN_ZOOM = 50;
 const MAX_ZOOM = 300;

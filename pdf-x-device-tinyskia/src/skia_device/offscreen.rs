@@ -93,25 +93,29 @@ impl<'a> SkiaDevice<'a> {
     }
 
     pub(super) fn end_offscreen_composite(&mut self, opacity: f64) -> PDFResult<()> {
-        let Some((saved, _permit)) = self.offscreen_stack.pop() else {
+        let Some((mut layer_bytes, _permit)) = self.offscreen_stack.pop() else {
             return Ok(());
         };
+        if self.is_clip_empty() {
+            self.pixmap.data_mut().copy_from_slice(&layer_bytes);
+            return Ok(());
+        }
         let opacity = (opacity as f32).clamp(0.0, 1.0);
 
         // A transparency group is composited onto its backdrop with the
         // blend mode in effect when the group was invoked (PDF §11.6.3;
         // pdf.js canvas.js beginGroup/endGroup restores the BM around the
-        // group layer draw). The old hand-rolled SourceOver loop dropped
-        // /BM — e.g. corpus/0041790 stacks dozens of /Multiply and
-        // /SoftLight forms over the background shading, which rendered as
-        // plain covers instead of darkening blends.
+        // group layer draw).
         let size = tiny_skia::IntSize::from_wh(self.pixmap.width(), self.pixmap.height())
             .ok_or(PDFError::Generic("Failed to create IntSize".into()))?;
-        let layer_bytes = self.pixmap.data_mut().to_vec();
-        self.pixmap.data_mut().copy_from_slice(&saved);
-        drop(saved);
-        if self.is_clip_empty() {
-            return Ok(());
+        {
+            let dst = self.pixmap.data_mut();
+            if layer_bytes.len() != dst.len() {
+                return Err(PDFError::Generic("Offscreen buffer size mismatch".into()));
+            }
+            // Swap rendered group layer (`dst`) and saved backdrop (`layer_bytes`)
+            // in place instead of allocating a third full-page buffer via `.to_vec()`.
+            dst.swap_with_slice(&mut layer_bytes);
         }
         let Some(layer) = Pixmap::from_vec(layer_bytes, size) else {
             return Ok(());

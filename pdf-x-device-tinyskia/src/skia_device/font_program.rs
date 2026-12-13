@@ -249,6 +249,8 @@ impl FontProgram {
 /// first wins and both return that entry, so thread timing never shows up in
 /// the output (outlining is deterministic). It also means a panic inside
 /// outlining poisons nothing.
+const MAX_GLYPH_PATH_CACHE_ENTRIES: usize = 4096;
+
 fn cached_path<K: Copy + Eq + std::hash::Hash>(
     cache: &RwLock<HashMap<K, Option<tiny_skia::Path>>>,
     key: K,
@@ -267,13 +269,13 @@ fn cached_path<K: Copy + Eq + std::hash::Hash>(
     let mut cache = cache
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    match cache.entry(key) {
-        std::collections::hash_map::Entry::Occupied(first) => first.get().clone(),
-        std::collections::hash_map::Entry::Vacant(slot) => {
-            slot.insert(path.clone());
-            path
-        }
+    if let Some(existing) = cache.get(&key) {
+        return existing.clone();
     }
+    if cache.len() < MAX_GLYPH_PATH_CACHE_ENTRIES {
+        cache.insert(key, path.clone());
+    }
+    path
 }
 
 /// Fetch (or build once) the shared program for `(data, custom_encoding)`.

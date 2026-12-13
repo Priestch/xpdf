@@ -136,8 +136,8 @@ pub fn interpret_with_scale<D: Device>(
     device.close_path();
     device.clip_path(FillRule::NonZero)?;
 
-    // Parse the decoded content stream into operations.
-    let stream = Box::new(Stream::from_bytes(page.contents().to_vec())) as Box<dyn BaseStream>;
+    // Parse the decoded content stream into operations without cloning the buffer.
+    let stream = Box::new(Stream::from_arc_bytes(page.contents_arc())) as Box<dyn BaseStream>;
     let lexer = Lexer::new_for_content_stream(stream)?;
     let parser = Parser::new(lexer)?;
     let mut evaluator = ContentStreamEvaluator::new(parser);

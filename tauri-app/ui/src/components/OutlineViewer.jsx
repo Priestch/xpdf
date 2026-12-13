@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { invoke } from '../web/tauriBridge';
 
 /**
  * OutlineViewer component - displays PDF bookmarks/outline
@@ -59,8 +59,11 @@ function OutlineViewer({ documentLoaded }) {
 
   const handleItemClick = (item) => {
     if (item.url) {
-      // Open URL in browser
-      window.open(item.url, '_blank');
+      const link = document.createElement('a');
+      link.href = item.url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.click();
     } else if (item.page !== null && item.page !== undefined) {
       // Navigate to page (page viewer integration needed)
       console.log('Navigate to page:', item.page);

@@ -413,26 +413,85 @@ pub fn get_editor_state(state: State<'_, AppState>) -> Result<EditorState, Strin
     Ok(editor_state(doc))
 }
 
-/// Save the original bytes plus one incremental update and reopen the result.
+/// Stream the original PDF plus one incremental update to `file_path` and reopen via chunked I/O.
 #[tauri::command]
 pub fn save_pdf_as(file_path: String, state: State<'_, AppState>) -> Result<EditorState, String> {
+    use std::io::{BufReader, BufWriter, Write};
+    use std::path::Path;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     let source_path = state
         .file_path
         .lock()
         .unwrap()
         .clone()
         .ok_or("No document loaded")?;
-    let original = fs::read(&source_path).map_err(|e| e.to_string())?;
+    let dest_path = PathBuf::from(&file_path);
+
     let mut guard = state.document.lock().unwrap();
-    let doc = guard.as_ref().ok_or("No document loaded")?;
-    let update = doc
-        .incremental_update(&original)
-        .map_err(|e| e.to_string())?;
-    let mut output = original;
-    output.extend_from_slice(&update);
-    fs::write(&file_path, &output).map_err(|e| e.to_string())?;
-    let reopened = pdf_x_core::PDFDocument::open(output).map_err(|e| e.to_string())?;
+    let update = {
+        let doc = guard.as_mut().ok_or("No document loaded")?;
+        doc.incremental_update_from_source()
+            .map_err(|e| e.to_string())?
+    };
+
+    let parent_dir = match dest_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    let mut tmp_path = None;
+    let mut tmp_file = None;
+    for attempt in 0..16u32 {
+        let candidate = parent_dir.join(format!(".pdfx-save-{pid}-{nanos}-{attempt}.tmp"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                tmp_path = Some(candidate);
+                tmp_file = Some(file);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let tmp_path = tmp_path.ok_or("Failed to allocate temporary save file")?;
+    let tmp_file = tmp_file.ok_or("Failed to open temporary save file")?;
+
+    let write_res = (|| -> std::io::Result<()> {
+        let src_file = fs::File::open(&source_path)?;
+        let mut reader = BufReader::with_capacity(64 * 1024, src_file);
+        let mut writer = BufWriter::with_capacity(64 * 1024, tmp_file);
+        std::io::copy(&mut reader, &mut writer)?;
+        writer.write_all(&update)?;
+        writer.flush()?;
+        writer.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.to_string());
+    }
+
+    // Close the existing document/FileChunkedStream handle before replacing `dest_path`,
+    // which may equal `source_path`.
+    *guard = None;
+    if let Err(err) = fs::rename(&tmp_path, &dest_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.to_string());
+    }
+
+    let reopened = pdf_x_source_file::open_file(&dest_path, None, None).map_err(|e| e.to_string())?;
     *guard = Some(reopened);
-    *state.file_path.lock().unwrap() = Some(PathBuf::from(file_path));
+    *state.file_path.lock().unwrap() = Some(dest_path);
     Ok(editor_state(guard.as_ref().unwrap()))
 }

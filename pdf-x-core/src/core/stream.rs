@@ -61,6 +61,12 @@ impl Stream {
         Self::new(bytes, 0, length)
     }
 
+    /// Creates a new Stream sharing an existing `Arc<Vec<u8>>` without copying.
+    pub fn from_arc_bytes(bytes: Arc<Vec<u8>>) -> Self {
+        let length = bytes.len();
+        Self::from_arc(bytes, 0, length)
+    }
+
     /// Returns a reference to the underlying byte buffer.
     pub fn get_bytes_ref(&self) -> &[u8] {
         &self.bytes

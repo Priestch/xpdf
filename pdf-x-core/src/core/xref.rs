@@ -43,6 +43,72 @@ impl XRefEntry {
     }
 }
 
+const MAX_XREF_CACHE_ENTRIES: usize = 1000;
+const MAX_XREF_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_XREF_CACHE_SINGLE_OBJECT_BYTES: usize = 4 * 1024 * 1024;
+
+struct CachedObject {
+    object: Arc<PDFObject>,
+    bytes: usize,
+}
+
+struct BoundedObjectCache {
+    inner: LruCache<Ref, CachedObject, std::hash::BuildHasherDefault<rustc_hash::FxHasher>>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    max_single_object_bytes: usize,
+}
+
+impl BoundedObjectCache {
+    fn new(max_entries: usize, max_bytes: usize, max_single_object_bytes: usize) -> Self {
+        let cap = NonZeroUsize::new(max_entries.max(1)).unwrap();
+        Self {
+            inner: LruCache::with_hasher(
+                cap,
+                std::hash::BuildHasherDefault::<rustc_hash::FxHasher>::default(),
+            ),
+            total_bytes: 0,
+            max_entries: max_entries.max(1),
+            max_bytes,
+            max_single_object_bytes,
+        }
+    }
+
+    fn get(&mut self, key: &Ref) -> Option<&Arc<PDFObject>> {
+        self.inner.get(key).map(|entry| &entry.object)
+    }
+
+    fn put(&mut self, key: Ref, object: Arc<PDFObject>) {
+        let bytes = super::resolved_page::estimate_object_bytes(&object).max(1);
+        if bytes > self.max_single_object_bytes {
+            if let Some(prev) = self.inner.pop(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
+            }
+            return;
+        }
+        if let Some(prev) = self.inner.pop(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
+        }
+        while self.inner.len() >= self.max_entries
+            || (self.total_bytes.saturating_add(bytes) > self.max_bytes && !self.inner.is_empty())
+        {
+            if let Some((_, evicted)) = self.inner.pop_lru() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+            } else {
+                break;
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        let _ = self.inner.put(key, CachedObject { object, bytes });
+    }
+
+    fn clear(&mut self) {
+        self.inner.clear();
+        self.total_bytes = 0;
+    }
+}
+
 /// Cross-reference table for a PDF document.
 ///
 /// The xref table maps object numbers to their locations in the PDF file.
@@ -54,14 +120,14 @@ pub struct XRef {
     entries: Vec<Option<XRefEntry>>,
 
     /// Cache of parsed objects (full indirect reference -> PDFObject)
-    /// Uses Arc to avoid expensive cloning of large objects
-    /// Uses LRU cache with FxHashMap for bounded memory and fast access
-    /// Default capacity: 1000 objects (~10MB for typical PDFs)
+    /// Uses Arc to avoid expensive cloning of large objects.
+    /// Bounded by both entry count (1000) and total approximate retained bytes (32 MiB),
+    /// skipping single objects larger than 4 MiB so large image streams cannot evict
+    /// working dictionaries/fonts or bloat RSS.
     /// Wrapped in `RefCell` so the cache can be checked with `&self` (no `&mut self`
     /// needed for a probe). Cache mutations through `RefCell` are never re-entrant, so
     /// runtime panics from overlapping borrows do not occur.
-    cache:
-        RefCell<LruCache<Ref, Arc<PDFObject>, std::hash::BuildHasherDefault<rustc_hash::FxHasher>>>,
+    cache: RefCell<BoundedObjectCache>,
 
     /// The trailer dictionary
     trailer: Option<PDFObject>,
@@ -133,12 +199,11 @@ impl XRef {
     /// Any [`BaseStream`] coerces (blanket [`DocumentSource`] impl), so
     /// `XRef::new(Box::new(stream))` keeps working for memory/chunked sources.
     pub fn new(source: Box<dyn DocumentSource>) -> Self {
-        // Default cache capacity: 1000 objects
-        // This is enough for most PDFs while keeping memory bounded
-        let capacity = NonZeroUsize::new(1000).unwrap();
-        let cache = LruCache::with_hasher(
-            capacity,
-            std::hash::BuildHasherDefault::<rustc_hash::FxHasher>::default(),
+        // Default cache capacity: 1000 objects / 32 MiB / 4 MiB max single object
+        let cache = BoundedObjectCache::new(
+            MAX_XREF_CACHE_ENTRIES,
+            MAX_XREF_CACHE_BYTES,
+            MAX_XREF_CACHE_SINGLE_OBJECT_BYTES,
         );
 
         XRef {
@@ -268,147 +333,142 @@ impl XRef {
         Ok(())
     }
 
-    /// Rebuild the xref table by scanning the whole file for `N G obj` patterns.
+    /// Rebuild the xref table by scanning the file with a bounded sliding window
+    /// for `N G obj` patterns.
     ///
     /// Last-resort recovery for corrupt/truncated PDFs where the normal xref read fails
     /// or `startxref` is missing. Ports pdf.js's `XRef.indexObjects()`
-    /// (`pdf.js/src/core/xref.js`): it reads the entire file, records every indirect
-    /// object's offset, pulls compressed entries from any `/Type /XRef` streams it
-    /// encounters, and selects a trailer whose `/Root → /Pages → /Count` validates.
-    ///
-    /// **Progressive-loading exception:** this scans the whole file (pdf.js's
-    /// `stream.getBytes()` equivalent — pdf.js buffers the entire file, so its
-    /// single full read always works). Ours reads through
-    /// [`read_all_windowed`] so chunked sources can serve it: one
-    /// `get_byte_range(0, length)` fails with `DataMissing` for any range wider
-    /// than the source's chunk cache. The normal path never calls this.
+    /// (`pdf.js/src/core/xref.js`): it streams through the file in bounded windows (~256 KiB),
+    /// records every indirect object's offset, pulls compressed entries from any `/Type /XRef`
+    /// streams it encounters, indexes `/Type /ObjStm` object streams, and selects a trailer
+    /// whose `/Root → /Pages → /Count` validates.
     pub(crate) fn recover_by_scan(&mut self) -> PDFResult<()> {
-        let length = self.source.length();
-        let buf = read_all_windowed(self.source.as_mut(), length)?;
-        let buf = buf.as_slice();
-        let length = buf.len();
-
         // Reset any partial entries/cache left by the failed normal parse.
         self.entries.clear();
         self.cache.borrow_mut().clear();
-
-        const TAB: u8 = 0x9;
-        const LF: u8 = 0xa;
-        const CR: u8 = 0xd;
-        const SPACE: u8 = 0x20;
-        const PERCENT: u8 = 0x25;
 
         let mut trailers: Vec<usize> = Vec::new();
         let mut xref_stms: Vec<usize> = Vec::new();
         let mut obj_stms: Vec<u32> = Vec::new();
 
-        let mut position = 0usize;
-        while position < length {
-            let ch = buf[position];
-            if ch == TAB || ch == LF || ch == CR || ch == SPACE {
-                position += 1;
-                continue;
-            }
-            if ch == PERCENT {
-                // %-comment: skip to end of line.
-                position += 1;
-                while position < length && buf[position] != LF && buf[position] != CR {
+        {
+            let mut scanner = SlidingWindow::new(self.source.as_mut());
+            let length = scanner.length();
+
+            const TAB: u8 = 0x9;
+            const LF: u8 = 0xa;
+            const CR: u8 = 0xd;
+            const SPACE: u8 = 0x20;
+            const PERCENT: u8 = 0x25;
+
+            let mut position = 0usize;
+            while position < length {
+                let ch = scanner.byte_at(position)?;
+                if ch == TAB || ch == LF || ch == CR || ch == SPACE {
                     position += 1;
+                    continue;
                 }
-                continue;
-            }
+                if ch == PERCENT {
+                    // %-comment: skip to end of line.
+                    position += 1;
+                    while position < length {
+                        let b = scanner.byte_at(position)?;
+                        if b == LF || b == CR {
+                            break;
+                        }
+                        position += 1;
+                    }
+                    continue;
+                }
 
-            // readToken: bytes from `position` until LF/CR/LT('<').
-            let token_len = read_token_len(buf, position);
-            let token = &buf[position..position + token_len];
+                // Read token prefix until LF/CR/'<' and classify keyword / object header.
+                let (token_len, is_xref, obj_header, is_trailer) =
+                    scanner.classify_token(position)?;
 
-            if starts_with_keyword(token, b"xref") {
-                // skip to the "trailer" keyword, record it, then skip to "startxref".
-                position = match skip_until(buf, position, b"trailer") {
-                    Some(p) => p,
-                    None => break,
-                };
-                trailers.push(position);
-                position = skip_until(buf, position, b"startxref").unwrap_or(position);
-                continue;
-            }
+                if is_xref {
+                    // skip to the "trailer" keyword, record it, then skip to "startxref".
+                    position = match scanner.skip_until(position, b"trailer")? {
+                        Some(p) => p,
+                        None => break,
+                    };
+                    trailers.push(position);
+                    position = scanner
+                        .skip_until(position, b"startxref")?
+                        .unwrap_or(position);
+                    continue;
+                }
 
-            if let Some((num, generation)) = parse_obj_header(token) {
-                let body_start = position + token_len;
+                if let Some((num, generation)) = obj_header {
+                    let body_start = position + token_len;
 
-                // (a) Validate before recording: only accept the object if a plausible
-                // object-start byte follows the `N G obj` header. This filters the
-                // false-positive headers that binary stream content produces (hayro does the
-                // same by attempting a read), and — crucially — keeps us from later parsing
-                // at bogus offsets where the lexer can loop on garbage.
-                if !plausible_object_start(buf, body_start) {
-                    let resume = match find_object_boundary(buf, body_start) {
+                    // (a) Validate before recording: only accept the object if a plausible
+                    // object-start byte follows the `N G obj` header. This filters the
+                    // false-positive headers that binary stream content produces, and keeps
+                    // us from later parsing at bogus offsets where the lexer can loop on garbage.
+                    if !scanner.plausible_object_start_at(body_start)? {
+                        let (boundary, _, _) = scanner.scan_object_region(body_start, false)?;
+                        let resume = match boundary {
+                            Some(ObjectBoundary::Endobj(e)) => e + b"endobj".len(),
+                            Some(ObjectBoundary::Header(h))
+                            | Some(ObjectBoundary::Xref(h))
+                            | Some(ObjectBoundary::Trailer(h)) => h,
+                            None => body_start + token_len + 1,
+                        };
+                        position = resume.max(body_start + 1);
+                        continue;
+                    }
+
+                    // Record the object offset (first-writer-wins, like pdf.js).
+                    set_entry_if_none(
+                        &mut self.entries,
+                        num,
+                        XRefEntry::Uncompressed {
+                            offset: position as u64,
+                            generation,
+                        },
+                    );
+
+                    // (b) The body ends at the next `endobj` — or at a new object
+                    // header when `endobj` is missing — while streaming-checking the
+                    // body for `/XRef` and `/ObjStm` markers.
+                    let (boundary, has_xref, has_objstm) =
+                        scanner.scan_object_region(body_start, true)?;
+                    let resume = match boundary {
                         Some(ObjectBoundary::Endobj(e)) => e + b"endobj".len(),
                         Some(ObjectBoundary::Header(h))
                         | Some(ObjectBoundary::Xref(h))
                         | Some(ObjectBoundary::Trailer(h)) => h,
-                        // Nothing recordable follows: skip just past this
-                        // (implausible) header token and keep scanning.
-                        None => body_start + token_len + 1,
+                        None => length,
                     };
-                    position = resume.max(body_start + 1);
+
+                    if has_xref {
+                        xref_stms.push(position);
+                    }
+                    if has_objstm {
+                        obj_stms.push(num);
+                    }
+
+                    // Continue at the boundary found in (b).
+                    position = resume;
                     continue;
                 }
 
-                // Record the object offset (first-writer-wins, like pdf.js).
-                set_entry_if_none(
-                    &mut self.entries,
-                    num,
-                    XRefEntry::Uncompressed {
-                        offset: position as u64,
-                        generation,
-                    },
-                );
-
-                // (b) The body ends at the next `endobj` — or at a new object
-                // header when `endobj` is missing (pdf.js gEndobjRegExp,
-                // "fixes issue9105_reduced.pdf"): resuming the scan AT the
-                // header records it next round instead of swallowing it as
-                // body content.
-                let (body_end, resume) = object_region(buf, body_start);
-                let body = &buf[body_start..body_end];
-
-                // Detect an xref-stream object: its body contains `/XRef` followed by a
-                // non-letter.
-                if let Some(off) = skip_until(body, 0, b"/XRef") {
-                    let after = off + b"/XRef".len();
-                    if after >= body.len() || body[after] < 0x40 {
-                        xref_stms.push(position);
-                    }
+                if is_trailer {
+                    trailers.push(position);
+                    position += token_len;
+                    continue;
                 }
 
-                // (b) Detect an Object Stream (`/Type /ObjStm`): we'll decode it after the
-                // scan and index every object it contains as a Compressed entry, so objects
-                // stored only in an ObjStm become resolvable (hayro does this inline).
-                if has_type_objstm(body) {
-                    obj_stms.push(num);
-                }
-
-                // Continue at the boundary found in (b).
-                position = resume;
-                continue;
+                // Unrecognized token: skip past it.
+                position = position + token_len + 1;
             }
-
-            if starts_with_keyword(token, b"trailer") {
-                trailers.push(position);
-                position += token_len;
-                continue;
-            }
-
-            // Unrecognized token: skip past it.
-            position += token_len + 1;
         }
 
         // Pull compressed (type-2) entries from any xref-stream objects we found, reusing
         // the existing section parser (it handles `/Type /XRef` streams + /Prev). Failures
         // are tolerated — partial recovery beats none.
         for &off in &xref_stms {
-            let _ = self.parse_one_xref_section(off);
+            let _ = self.parse_section_ensuring(off);
         }
 
         // (b) Index every object inside each ObjStm we found, as Compressed entries — so
@@ -418,31 +478,59 @@ impl XRef {
         }
 
         // Select a trailer from the candidates (or fall back to a dict carrying /Root).
-        self.trailer = self.select_recovery_trailer(&trailers, buf)?;
+        self.trailer = self.select_recovery_trailer(&trailers)?;
         self.recovered = true;
         Ok(())
     }
 
-    /// Read the `trailer` keyword + dictionary at `offset`. Returns the dict, or `None`
-    /// if it doesn't parse as `trailer << ... >>`.
-    fn parse_trailer_dict_at(&mut self, offset: usize) -> Option<PDFObject> {
+    /// Read the `trailer` keyword + dictionary at `offset`. Returns `Ok(None)`
+    /// if it doesn't parse as `trailer << ... >>`, or propagates `DataMissing`.
+    fn parse_trailer_dict_at(&mut self, offset: usize) -> PDFResult<Option<PDFObject>> {
         let length = self.source.length();
-        let sub = self
+        let probe_len = 4096.min(length.saturating_sub(offset));
+        if probe_len > 0 {
+            if let Err(e @ PDFError::DataMissing { .. }) =
+                self.source.ensure_range(offset, probe_len)
+            {
+                return Err(e);
+            }
+        }
+        let sub = match self
             .source
             .make_sub_stream(offset, length.saturating_sub(offset))
-            .ok()?;
-        let lexer = Lexer::new(sub).ok()?;
-        let mut parser = Parser::new(lexer).ok()?;
-        let kw = parser.get_object().ok()?;
+        {
+            Ok(s) => s,
+            Err(e @ PDFError::DataMissing { .. }) => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        let lexer = match Lexer::new(sub) {
+            Ok(l) => l,
+            Err(e @ PDFError::DataMissing { .. }) => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        let mut parser = match Parser::new(lexer) {
+            Ok(p) => p,
+            Err(e @ PDFError::DataMissing { .. }) => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        let kw = match parser.get_object() {
+            Ok(o) => o,
+            Err(e @ PDFError::DataMissing { .. }) => return Err(e),
+            Err(_) => return Ok(None),
+        };
         if !kw.is_command("trailer") {
-            return None;
+            return Ok(None);
         }
-        let dict = parser.get_object().ok()?;
-        match dict {
+        let dict = match parser.get_object() {
+            Ok(o) => o,
+            Err(e @ PDFError::DataMissing { .. }) => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        Ok(match dict {
             PDFObject::Dictionary(_) => Some(dict),
             // Some generators nest the dict (pdf.js handles `dict.dict`).
             _ => None,
-        }
+        })
     }
 
     /// Validate that `dict`'s `/Root` resolves to a catalog with `/Pages` whose `/Count`
@@ -565,18 +653,12 @@ impl XRef {
 
     /// Pick the recovery trailer: prefer a validated candidate with `/ID`, else the last
     /// validated candidate, else (pdf.js final fallback) the first dict carrying `/Root`.
-    /// `buf` is the whole-file buffer (already read by `recover_by_scan`) reused for the
-    /// byte-scan fallback.
-    fn select_recovery_trailer(
-        &mut self,
-        candidates: &[usize],
-        buf: &[u8],
-    ) -> PDFResult<Option<PDFObject>> {
+    fn select_recovery_trailer(&mut self, candidates: &[usize]) -> PDFResult<Option<PDFObject>> {
         let mut with_id: Option<PDFObject> = None;
         let mut validated_last: Option<PDFObject> = None;
 
         for &off in candidates {
-            let dict_obj = match self.parse_trailer_dict_at(off) {
+            let dict_obj = match self.parse_trailer_dict_at(off)? {
                 Some(d) => d,
                 None => continue,
             };
@@ -614,7 +696,9 @@ impl XRef {
             let Some(XRefEntry::Uncompressed { offset, .. }) = self.get_entry(num) else {
                 continue;
             };
-            if let Some((root_num, root_gen)) = extract_root_ref(buf, *offset as usize) {
+            if let Some((root_num, root_gen)) =
+                extract_root_ref_from_source(self.source.as_mut(), *offset as usize)?
+            {
                 let mut dict = HashMap::new();
                 dict.insert(
                     "Root".to_string(),
@@ -1655,6 +1739,20 @@ impl XRef {
         self.source.length()
     }
 
+    /// Reads up to the last `max_len` bytes of the backing source without buffering
+    /// the whole document, returning `(total_length, tail_bytes)`.
+    pub fn read_tail_bytes(&mut self, max_len: usize) -> PDFResult<(usize, Vec<u8>)> {
+        let total_len = self.source.length();
+        let read_len = max_len.min(total_len);
+        if read_len == 0 {
+            return Ok((total_len, Vec::new()));
+        }
+        let start = total_len - read_len;
+        self.source.ensure_range(start, read_len)?;
+        let bytes = self.source.get_byte_range(start, total_len)?;
+        Ok((total_len, bytes))
+    }
+
     /// Returns the catalog (root) dictionary.
     pub fn catalog(&mut self) -> PDFResult<PDFObject> {
         // Clone the root reference to avoid borrow checker issues
@@ -2524,6 +2622,62 @@ mod tests {
             other => panic!("expected stream, got {other:?}"),
         }
     }
+
+    #[test]
+    fn bounded_object_cache_evicts_by_byte_budget_and_skips_oversized() {
+        let mut cache = BoundedObjectCache::new(100, 1024, 512);
+        let obj1 = Arc::new(PDFObject::String(vec![b'a'; 400]));
+        let obj2 = Arc::new(PDFObject::String(vec![b'b'; 400]));
+        let obj3 = Arc::new(PDFObject::String(vec![b'c'; 400]));
+        let huge = Arc::new(PDFObject::String(vec![b'z'; 600]));
+
+        cache.put(Ref::new(1, 0), obj1);
+        cache.put(Ref::new(2, 0), obj2);
+        assert!(cache.get(&Ref::new(1, 0)).is_some());
+        assert!(cache.get(&Ref::new(2, 0)).is_some());
+
+        // Inserting obj3 pushes total_bytes above 1024, evicting LRU (obj1).
+        cache.put(Ref::new(3, 0), obj3);
+        assert!(cache.get(&Ref::new(1, 0)).is_none());
+        assert!(cache.get(&Ref::new(2, 0)).is_some());
+        assert!(cache.get(&Ref::new(3, 0)).is_some());
+        assert!(cache.total_bytes <= 1024);
+
+        // Oversized single object (>512 bytes) is skipped instead of thrashing cache.
+        cache.put(Ref::new(4, 0), huge);
+        assert!(cache.get(&Ref::new(4, 0)).is_none());
+        assert!(cache.get(&Ref::new(2, 0)).is_some());
+        assert!(cache.get(&Ref::new(3, 0)).is_some());
+    }
+
+    #[test]
+    fn recovery_scan_streams_large_body_across_sliding_windows() {
+        // Build a truncated PDF whose first object contains a >600 KiB dummy stream
+        // (spanning multiple 256 KiB sliding windows) followed by the catalog/pages/page.
+        let mut data = Vec::new();
+        data.extend_from_slice(b"%PDF-1.4\n");
+        let payload = vec![b'A'; 620 * 1024];
+        data.extend_from_slice(
+            format!("10 0 obj\n<< /Length {} >>\nstream\n", payload.len()).as_bytes(),
+        );
+        data.extend_from_slice(&payload);
+        data.extend_from_slice(b"\nendstream\nendobj\n");
+        data.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        data.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        data.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n");
+        data.extend_from_slice(b"trailer\n<< /Size 11 /Root 1 0 R >>\n");
+
+        let stream = Box::new(Stream::from_bytes(data)) as Box<dyn DocumentSource>;
+        let mut xref = XRef::new(stream);
+        xref.recover_by_scan().expect("streaming recovery should succeed");
+
+        assert!(xref.get_entry(10).is_some());
+        assert!(xref.get_entry(1).is_some());
+        assert!(xref.get_entry(2).is_some());
+        assert!(xref.get_entry(3).is_some());
+        let cat = xref.catalog().expect("catalog should resolve");
+        assert!(cat.as_dictionary().is_some());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2531,59 +2685,275 @@ mod tests {
 // avoid pulling in a `regex` dependency; mirrors pdf.js's `indexObjects` scan.
 // ---------------------------------------------------------------------------
 
-/// Read `[0, length)` into one contiguous buffer, in windows a progressive
-/// source can actually serve.
+/// Bounded sliding-window reader over a [`DocumentSource`] for [`XRef::recover_by_scan`].
 ///
-/// A chunked source keeps only an LRU window of loaded chunks, so a single
-/// `get_byte_range(0, length)` fails with `DataMissing` for any range wider
-/// than the cache — and loading the whole range first does not help, because
-/// the LRU evicts the head while the tail loads. (The buffered path never
-/// sees this: its stream is fully resident, which is the situation pdf.js's
-/// full-file recovery scan assumes.) Read in windows instead: serve each one
-/// through the source's own `ensure_range`, halving when the source cannot
-/// hold the whole window (tight cache configs) down to a floor that fits any
-/// sane chunking.
-///
-/// A `DataMissing` returned to the caller means the source could not load
-/// synchronously (async shell): the drive boundary adapts it to a `Need`.
-fn read_all_windowed(source: &mut dyn DocumentSource, length: usize) -> PDFResult<Vec<u8>> {
+/// Keeps at most ~`window + lookahead` (~256 KiB) in memory regardless of PDF size,
+/// halving the read window on tight chunked sources down to 4 KiB and propagating
+/// `DataMissing` when an async source cannot load synchronously.
+struct SlidingWindow<'a> {
+    source: &'a mut dyn DocumentSource,
+    length: usize,
+    window: usize,
+    buf: Vec<u8>,
+    buf_start: usize,
+}
+
+impl<'a> SlidingWindow<'a> {
     const INITIAL_WINDOW: usize = 256 * 1024;
     const MIN_WINDOW: usize = 4 * 1024;
+    const BOUNDARY_LOOKAHEAD: usize = 256;
 
-    let mut buf = Vec::with_capacity(length);
-    let mut window = INITIAL_WINDOW;
-    let mut pos = 0usize;
-    while pos < length {
-        let end = (pos + window).min(length);
-        match source.get_byte_range(pos, end) {
-            Ok(bytes) => {
-                buf.extend_from_slice(&bytes);
-                pos = end;
-            }
-            Err(PDFError::DataMissing { .. }) => {
-                if source.ensure_range(pos, end - pos).is_err() {
-                    return Err(PDFError::DataMissing {
-                        position: pos,
-                        length: end - pos,
-                    });
-                }
-                if let Ok(bytes) = source.get_byte_range(pos, end) {
-                    buf.extend_from_slice(&bytes);
-                    pos = end;
-                    continue;
-                }
-                if window <= MIN_WINDOW {
-                    return Err(PDFError::DataMissing {
-                        position: pos,
-                        length: end - pos,
-                    });
-                }
-                window = (window / 2).max(MIN_WINDOW);
-            }
-            Err(e) => return Err(e),
+    fn new(source: &'a mut dyn DocumentSource) -> Self {
+        let length = source.length();
+        Self {
+            source,
+            length,
+            window: Self::INITIAL_WINDOW,
+            buf: Vec::new(),
+            buf_start: 0,
         }
     }
-    Ok(buf)
+
+    fn length(&self) -> usize {
+        self.length
+    }
+
+    fn buf_end(&self) -> usize {
+        self.buf_start + self.buf.len()
+    }
+
+    /// Ensure `[abs_pos, (abs_pos + min_bytes).min(length))` is resident in `self.buf`,
+    /// preserving 1 preceding context byte (`abs_pos - 1`) for word-boundary checks.
+    fn ensure_at(&mut self, abs_pos: usize, min_bytes: usize) -> PDFResult<()> {
+        let needed_end = abs_pos.saturating_add(min_bytes).min(self.length);
+        let keep_from = abs_pos.saturating_sub(1);
+
+        if abs_pos >= self.buf_start && needed_end <= self.buf_end() && keep_from >= self.buf_start
+        {
+            return Ok(());
+        }
+
+        if keep_from > self.buf_end() || keep_from < self.buf_start {
+            self.buf.clear();
+            self.buf_start = keep_from;
+        } else if keep_from > self.buf_start {
+            let drop_n = keep_from - self.buf_start;
+            self.buf.drain(..drop_n);
+            self.buf_start = keep_from;
+        }
+
+        while self.buf_end() < needed_end {
+            let read_pos = self.buf_end();
+            let end = read_pos.saturating_add(self.window).min(self.length);
+            if read_pos >= end {
+                break;
+            }
+            match self.source.get_byte_range(read_pos, end) {
+                Ok(bytes) => {
+                    self.buf.extend_from_slice(&bytes);
+                }
+                Err(PDFError::DataMissing { .. }) => {
+                    if self.source.ensure_range(read_pos, end - read_pos).is_err() {
+                        return Err(PDFError::DataMissing {
+                            position: read_pos,
+                            length: end - read_pos,
+                        });
+                    }
+                    if let Ok(bytes) = self.source.get_byte_range(read_pos, end) {
+                        self.buf.extend_from_slice(&bytes);
+                        continue;
+                    }
+                    if self.window <= Self::MIN_WINDOW {
+                        return Err(PDFError::DataMissing {
+                            position: read_pos,
+                            length: end - read_pos,
+                        });
+                    }
+                    self.window = (self.window / 2).max(Self::MIN_WINDOW);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn byte_at(&mut self, abs_pos: usize) -> PDFResult<u8> {
+        self.ensure_at(abs_pos, 1)?;
+        Ok(self.buf[abs_pos - self.buf_start])
+    }
+
+    fn scan_token_end(&mut self, mut pos: usize) -> PDFResult<usize> {
+        while pos < self.length {
+            self.ensure_at(pos, 4096)?;
+            let rel = pos - self.buf_start;
+            let slice = &self.buf[rel..];
+            let len = read_token_len(slice, 0);
+            if len < slice.len() {
+                return Ok(pos + len);
+            }
+            pos += len;
+        }
+        Ok(self.length)
+    }
+
+    fn classify_token(
+        &mut self,
+        abs_pos: usize,
+    ) -> PDFResult<(usize, bool, Option<(u32, u32)>, bool)> {
+        self.ensure_at(abs_pos, 512)?;
+        let rel = abs_pos - self.buf_start;
+        let slice = &self.buf[rel..];
+        let head_len = read_token_len(slice, 0);
+        let head = &slice[..head_len];
+
+        let is_xref = starts_with_keyword(head, b"xref");
+        let obj_header = if is_xref { None } else { parse_obj_header(head) };
+        let is_trailer = !is_xref && obj_header.is_none() && starts_with_keyword(head, b"trailer");
+
+        let token_len = if head_len < slice.len() || self.buf_end() >= self.length {
+            head_len
+        } else {
+            self.scan_token_end(abs_pos + head_len)? - abs_pos
+        };
+        Ok((token_len, is_xref, obj_header, is_trailer))
+    }
+
+    fn skip_until(&mut self, mut pos: usize, needle: &[u8]) -> PDFResult<Option<usize>> {
+        if needle.is_empty() || pos >= self.length {
+            return Ok(None);
+        }
+        let min_look = needle.len().max(4096);
+        while pos + needle.len() <= self.length {
+            self.ensure_at(pos, min_look)?;
+            let slice = &self.buf[pos - self.buf_start..];
+            if let Some(found) = slice.windows(needle.len()).position(|w| w == needle) {
+                return Ok(Some(pos + found));
+            }
+            if self.buf_end() >= self.length {
+                break;
+            }
+            let advance = slice.len().saturating_sub(needle.len() - 1).max(1);
+            pos += advance;
+        }
+        Ok(None)
+    }
+
+    fn plausible_object_start_at(&mut self, mut pos: usize) -> PDFResult<bool> {
+        while pos < self.length {
+            let b = self.byte_at(pos)?;
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                pos += 1;
+                continue;
+            }
+            return Ok(matches!(b, b'<' | b'(' | b'[' | b'/' | b'.' | b'+' | b'-')
+                || b.is_ascii_digit()
+                || matches!(b, b't' | b'f' | b'n'));
+        }
+        Ok(false)
+    }
+
+    /// Stream from `body_start` until the next object boundary (`endobj`, new header,
+    /// `xref`, `trailer <<`, or EOF). When `track_body_markers` is true, also checks
+    /// the scanned body bytes for `/XRef` and `/ObjStm` markers without retaining the body.
+    fn scan_object_region(
+        &mut self,
+        body_start: usize,
+        track_body_markers: bool,
+    ) -> PDFResult<(Option<ObjectBoundary>, bool, bool)> {
+        let mut pos = body_start;
+        let mut has_xref = false;
+        let mut has_objstm = false;
+
+        while pos < self.length {
+            self.ensure_at(pos, Self::BOUNDARY_LOOKAHEAD * 2)?;
+            let at_eof = self.buf_end() >= self.length;
+            let rel_from = pos - self.buf_start;
+            let scan_limit = if at_eof {
+                self.buf.len()
+            } else {
+                self.buf.len().saturating_sub(Self::BOUNDARY_LOOKAHEAD)
+            };
+
+            if let Some(boundary) = find_object_boundary_bounded(&self.buf, rel_from, scan_limit) {
+                let rel_end = match boundary {
+                    ObjectBoundary::Endobj(p)
+                    | ObjectBoundary::Header(p)
+                    | ObjectBoundary::Xref(p)
+                    | ObjectBoundary::Trailer(p) => p,
+                };
+                if track_body_markers && rel_end > rel_from {
+                    let tail = &self.buf[rel_from..rel_end];
+                    if !has_xref {
+                        has_xref = has_body_marker(tail, tail.len(), b"/XRef", true, |b| b < 0x40);
+                    }
+                    if !has_objstm {
+                        has_objstm = has_body_marker(tail, tail.len(), b"/ObjStm", true, |b| {
+                            !b.is_ascii_alphabetic()
+                        });
+                    }
+                }
+                let abs_boundary = match boundary {
+                    ObjectBoundary::Endobj(p) => ObjectBoundary::Endobj(self.buf_start + p),
+                    ObjectBoundary::Header(p) => ObjectBoundary::Header(self.buf_start + p),
+                    ObjectBoundary::Xref(p) => ObjectBoundary::Xref(self.buf_start + p),
+                    ObjectBoundary::Trailer(p) => ObjectBoundary::Trailer(self.buf_start + p),
+                };
+                return Ok((Some(abs_boundary), has_xref, has_objstm));
+            }
+
+            if track_body_markers && scan_limit > rel_from {
+                let chunk = &self.buf[rel_from..];
+                let check_limit = scan_limit - rel_from;
+                if !has_xref {
+                    has_xref =
+                        has_body_marker(chunk, check_limit, b"/XRef", at_eof, |b| b < 0x40);
+                }
+                if !has_objstm {
+                    has_objstm = has_body_marker(chunk, check_limit, b"/ObjStm", at_eof, |b| {
+                        !b.is_ascii_alphabetic()
+                    });
+                }
+            }
+
+            if at_eof {
+                break;
+            }
+            pos = self.buf_start + scan_limit;
+        }
+
+        Ok((None, has_xref, has_objstm))
+    }
+}
+
+fn has_body_marker(
+    haystack: &[u8],
+    limit: usize,
+    needle: &[u8],
+    end_of_body: bool,
+    is_valid_after: fn(u8) -> bool,
+) -> bool {
+    let mut off = 0usize;
+    while off < limit && off + needle.len() <= haystack.len() {
+        let Some(rel) = haystack[off..].windows(needle.len()).position(|w| w == needle) else {
+            break;
+        };
+        let match_pos = off + rel;
+        if match_pos >= limit {
+            break;
+        }
+        let after = match_pos + needle.len();
+        if after >= haystack.len() {
+            if end_of_body {
+                return true;
+            }
+            break;
+        }
+        if is_valid_after(haystack[after]) {
+            return true;
+        }
+        off = match_pos + 1;
+    }
+    false
 }
 
 /// Length of the token starting at `off`: bytes until LF/CR/LT('<'). (pdf.js `readToken`.)
@@ -2599,18 +2969,6 @@ fn read_token_len(buf: &[u8], mut off: usize) -> usize {
 /// (i.e. `kw` is a whole keyword, not a prefix of a longer word).
 fn starts_with_keyword(token: &[u8], kw: &[u8]) -> bool {
     token.starts_with(kw) && (token.len() == kw.len() || token[kw.len()].is_ascii_whitespace())
-}
-
-/// Offset of the first occurrence of `needle` at/after `off`, or `None`.
-/// (pdf.js `skipUntil`, but returns the absolute offset of the match.)
-fn skip_until(buf: &[u8], off: usize, needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || off >= buf.len() {
-        return None;
-    }
-    buf[off..]
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|p| off + p)
 }
 
 /// Parse a leading `(\d+)[ \t\r\n]+(\d+)[ \t\r\n]+obj\b` object header from `token`.
@@ -2666,12 +3024,6 @@ fn parse_obj_header(token: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-/// Offset of the next `endobj` at/after `off` (bounds an object's body for the
-/// `/XRef`-stream check and for advancing past the object).
-fn find_endobj(buf: &[u8], off: usize) -> Option<usize> {
-    skip_until(buf, off, b"endobj")
-}
-
 /// What ended an object region during the recovery scan.
 #[derive(Debug, PartialEq)]
 enum ObjectBoundary {
@@ -2686,26 +3038,23 @@ enum ObjectBoundary {
     Trailer(usize),
 }
 
-/// Find where the object starting at `from` ends: the first of `endobj`, a
-/// new `N G obj` header, an `xref` keyword, or `trailer <<` at a word
-/// boundary — in that scan order.
-///
-/// Port of pdf.js's `gEndobjRegExp = /\b(endobj|\d+\s+\d+\s+obj|xref|trailer\s*<<)\b/g`
-/// (xref.js `indexObjects`): searching for the next `obj` header rather
-/// than only `endobj` "ensure[s] that we won't skip over a new 'obj'
-/// operator in corrupt files where 'endobj' operators are missing (fixes
-/// issue9105_reduced.pdf)" — a missing `endobj` must not swallow the next
-/// object's header.
-fn find_object_boundary(buf: &[u8], from: usize) -> Option<ObjectBoundary> {
+/// Find where the object starting at `from` ends before `scan_limit` (exclusive):
+/// the first of `endobj`, a new `N G obj` header, an `xref` keyword, or `trailer <<`
+/// at a word boundary — in that scan order.
+fn find_object_boundary_bounded(
+    buf: &[u8],
+    from: usize,
+    scan_limit: usize,
+) -> Option<ObjectBoundary> {
     fn is_word(b: u8) -> bool {
         b.is_ascii_alphanumeric() || b == b'_'
     }
 
+    let limit = scan_limit.min(buf.len());
     let mut p = from;
-    while p < buf.len() {
+    while p < limit {
         let b = buf[p];
-        // `\b` before the match: the preceding byte must not be a word char
-        // (the scan position itself already skipped whitespace).
+        // `\b` before the match: the preceding byte must not be a word char.
         let bounded = p == 0 || !is_word(buf[p - 1]);
 
         if bounded && b.is_ascii_digit() {
@@ -2733,10 +3082,6 @@ fn find_object_boundary(buf: &[u8], from: usize) -> Option<ObjectBoundary> {
                     }
                 }
             }
-            // Not a header: resume at the first non-digit so a long digit
-            // run is not rescanned byte-by-byte. A boundary can only start
-            // where the preceding byte is not a word char, so nothing inside
-            // the skipped digits/whitespace is missed.
             p = q.max(p + 1);
             continue;
         }
@@ -2769,19 +3114,29 @@ fn find_object_boundary(buf: &[u8], from: usize) -> Option<ObjectBoundary> {
     None
 }
 
-/// Where to continue the recovery scan after the object whose body starts
-/// at `body_start`, and where that body ends (pdf.js computes both from
-/// the same `gEndobjRegExp` match). A missing `endobj` ends the body at
-/// the next boundary keyword and resumes the scan there, so a following
-/// header gets recorded instead of swallowed.
-fn object_region(buf: &[u8], body_start: usize) -> (usize, usize) {
-    match find_object_boundary(buf, body_start) {
-        Some(ObjectBoundary::Endobj(endobj)) => (endobj, endobj + b"endobj".len()),
-        Some(ObjectBoundary::Header(header))
-        | Some(ObjectBoundary::Xref(header))
-        | Some(ObjectBoundary::Trailer(header)) => (header, header),
-        None => (buf.len(), buf.len()),
+/// Byte-scan a small 512-byte window at `off` in `source` for `/Root <num> <gen> R`.
+fn extract_root_ref_from_source(
+    source: &mut dyn DocumentSource,
+    off: usize,
+) -> PDFResult<Option<(u32, u32)>> {
+    let end = off.saturating_add(512).min(source.length());
+    if off >= end {
+        return Ok(None);
     }
+    let region = match source.get_byte_range(off, end) {
+        Ok(bytes) => bytes,
+        Err(PDFError::DataMissing { .. }) => {
+            if source.ensure_range(off, end - off).is_err() {
+                return Err(PDFError::DataMissing {
+                    position: off,
+                    length: end - off,
+                });
+            }
+            source.get_byte_range(off, end)?
+        }
+        Err(e) => return Err(e),
+    };
+    Ok(extract_root_ref(&region, 0))
 }
 
 /// Byte-scan a small window at `off` for `/Root <num> <generation> R` and return the ref.
@@ -2824,35 +3179,6 @@ fn set_entry_if_none(entries: &mut Vec<Option<XRefEntry>>, num: u32, entry: XRef
     }
     if entries[num as usize].is_none() {
         entries[num as usize] = Some(entry);
-    }
-}
-
-/// Skip whitespace from `p`, then return true if the next byte is a plausible start of a
-/// PDF object (`<`, `(`, `[`, `/`, a number, or `t`/`f`/`n` for true/false/null). Used by
-/// the recovery scan to reject false-positive `N G obj` headers in binary content WITHOUT
-/// invoking the parser (which can loop on garbage). (hayro validates by attempting a read.)
-fn plausible_object_start(buf: &[u8], mut p: usize) -> bool {
-    while p < buf.len() && matches!(buf[p], b' ' | b'\t' | b'\r' | b'\n') {
-        p += 1;
-    }
-    if p >= buf.len() {
-        return false;
-    }
-    let c = buf[p];
-    matches!(c, b'<' | b'(' | b'[' | b'/' | b'.' | b'+' | b'-')
-        || c.is_ascii_digit()
-        || matches!(c, b't' | b'f' | b'n')
-}
-
-/// True if an object body contains a `/ObjStm` name (followed by a non-letter), i.e. the
-/// object is an Object Stream whose contained objects the recovery scan should index.
-fn has_type_objstm(body: &[u8]) -> bool {
-    match skip_until(body, 0, b"/ObjStm") {
-        Some(off) => {
-            let after = off + b"/ObjStm".len();
-            after >= body.len() || !body[after].is_ascii_alphabetic()
-        }
-        None => false,
     }
 }
 

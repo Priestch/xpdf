@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { invoke } from '../web/tauriBridge';
 
 /**
  * InspectorPanel - Right sidebar showing document information

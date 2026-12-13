@@ -1,4 +1,15 @@
 {
+  "name": "pdf-x",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "tauri-app/ui"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace=tauri-app/ui",
+    "build": "npm run build --workspace=tauri-app/ui",
+    "lint": "npm run build --workspace=tauri-app/ui"
+  },
   "dependencies": {
     "pdfjs-dist": "^6.3.289"
   }
